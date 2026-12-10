@@ -100,12 +100,12 @@ func available(s *slotstore.Slot, now time.Time) bool {
 		(s.Status == slotstore.StatusHeld && now.After(s.HoldUntil))
 }
 
-// Hold reserves a slot for HoldDuration. Same rule as the DynamoDB store:
-// the slot must be open, or its old hold expired, or it is still held by this
-// same patient with this same idempotency key (a retry of the same request).
+// Hold reserves a slot for HoldDuration if it is open or its old hold expired.
+// Same rules as the DynamoDB store. A retry (the slot is still held, or already
+// booked, by this patient under this same idempotency key) gets the original
+// receipt back and changes nothing, so retrying can't extend a hold.
 // Input: clinic, slot, patient, idempotency key (empty = no retry protection).
-// Output: a Hold receipt, or ErrNotFound / ErrSlotTaken. A retry re-claims the
-// slot, so it gets a receipt with a fresh 5-minute expiry.
+// Output: a Hold receipt, or ErrNotFound / ErrSlotTaken.
 func (m *Store) Hold(ctx context.Context, clinicID, slotID, patientID, idempotencyKey string) (slotstore.Hold, error) {
 	now := time.Now()
 	k := key(clinicID, slotID)
@@ -119,10 +119,13 @@ func (m *Store) Hold(ctx context.Context, clinicID, slotID, patientID, idempoten
 		return slotstore.Hold{}, slotstore.ErrNotFound
 	}
 
-	// a retry: this slot is still held by the same patient under the same key
-	retry := idempotencyKey != "" && s.Status == slotstore.StatusHeld &&
-		s.HeldBy == patientID && m.holdKeys[k] == idempotencyKey
-	if !available(s, now) && !retry {
+	// a retry: still my live hold (or my booking) under my key, so hand back
+	// the original receipt with its original expiry and change nothing
+	mine := idempotencyKey != "" && s.HeldBy == patientID && m.holdKeys[k] == idempotencyKey
+	if mine && (s.Status == slotstore.StatusBooked || (s.Status == slotstore.StatusHeld && now.Before(s.HoldUntil))) {
+		return slotstore.Hold{ClinicID: clinicID, SlotID: slotID, PatientID: patientID, ExpiresAt: s.HoldUntil}, nil
+	}
+	if !available(s, now) {
 		return slotstore.Hold{}, slotstore.ErrSlotTaken // someone else holds or booked it
 	}
 
@@ -180,7 +183,8 @@ func (m *Store) Confirm(ctx context.Context, h slotstore.Hold) error {
 		return nil // already booked by this patient: a retry, report success again
 	case s.Status == slotstore.StatusHeld && mine && now.Before(s.HoldUntil):
 		s.Status = slotstore.StatusBooked
-		s.HoldUntil = time.Time{} // bookings don't expire
+		// HoldUntil stays, so a retried Hold can return the original receipt;
+		// booked slots are never treated as free, whatever HoldUntil says
 		return nil
 	}
 	return slotstore.ErrHoldExpired
