@@ -54,14 +54,20 @@ func startCluster(t *testing.T) []*node {
 		if err != nil {
 			t.Fatal(err)
 		}
-		n, err := core.NewNode(core.Config{ID: id, Peers: ids, DataDir: filepath.Join(dir, id),
-			HeartbeatInterval: 20 * time.Millisecond, ElectionTimeout: 200 * time.Millisecond}, tr)
+		ncfg := core.Config{ID: id, Peers: ids, DataDir: filepath.Join(dir, id),
+			HeartbeatInterval: 20 * time.Millisecond, ElectionTimeout: 200 * time.Millisecond}
+		cm := NewCoreMetrics()
+		cm.Install(&ncfg)
+		n, err := core.NewNode(ncfg, tr)
 		if err != nil {
 			t.Fatal(err)
 		}
 		rep := replica.New(n, booking.NewFSM(), replica.Config{})
 		hs := https[id]
-		hs.Config.Handler = New(rep, apiAddrs).Handler()
+		srv := New(rep, apiAddrs)
+		srv.Core = cm
+		srv.Drops = tr.Dropped.Load
+		hs.Config.Handler = srv.Handler()
 		hs.Start()
 		nodes = append(nodes, &node{id: id, url: hs.URL, rep: rep, http: hs})
 		t.Cleanup(func() {

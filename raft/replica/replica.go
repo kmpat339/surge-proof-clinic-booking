@@ -36,6 +36,7 @@ import (
 
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/booking"
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/core"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/metrics"
 )
 
 var (
@@ -91,14 +92,16 @@ type result struct {
 }
 
 type request struct {
-	cmd  booking.Command
-	resC chan result // buffered(1): the applier/watcher never blocks on a caller
+	cmd      booking.Command
+	resC     chan result // buffered(1): the applier/watcher never blocks on a caller
+	enqueued time.Time
 }
 
 // batch is one proposed log entry this leader is waiting on.
 type batch struct {
 	index, term uint64
 	ids         []uint64
+	proposed    time.Time
 }
 
 // BatchStats are counters for metrics and the E6 report.
@@ -135,8 +138,74 @@ type Replica struct {
 	leaseReads, readIndexReads      atomic.Uint64
 	applyErr                        atomic.Pointer[error]
 
+	m *Metrics
+
 	stopC chan struct{}
 	wg    sync.WaitGroup
+}
+
+// Metrics are the replica's Prometheus metrics (register Collectors()).
+type Metrics struct {
+	// Request: time from Submit to answer, by op and path ("fast" = answered
+	// from committed state, "log" = went through consensus).
+	Request *metrics.HistogramVec
+	// Queue: time a request waited before its batch was proposed.
+	Queue *metrics.Histogram
+	// Consensus: time from proposing a batch to applying it (commit + apply).
+	Consensus *metrics.Histogram
+	// BatchSize: commands per proposed log entry.
+	BatchSize *metrics.Histogram
+	// Outcomes: answers by op and outcome.
+	Outcomes *metrics.CounterVec
+
+	collectors []metrics.Collector
+}
+
+func newMetrics() *Metrics {
+	m := &Metrics{
+		Request:  metrics.NewHistogramVec("raft_store_request_seconds", "Time from request to answer in the Raft store, by op and path (fast = no consensus, log = through the Raft log).", metrics.LatencyBuckets, "op", "path"),
+		Outcomes: metrics.NewCounterVec("raft_store_operations_total", "Store answers by op and outcome.", "op", "outcome"),
+	}
+	qv, q := metrics.NewHistogram("raft_store_queue_seconds", "Time a request waited for its batch to be proposed.", metrics.LatencyBuckets)
+	cv, c := metrics.NewHistogram("raft_store_consensus_seconds", "Time from proposing a batch to applying it (replication, fsync, commit, apply).", metrics.LatencyBuckets)
+	bv, b := metrics.NewHistogram("raft_store_batch_commands", "Commands per proposed log entry.", metrics.SizeBuckets)
+	m.Queue, m.Consensus, m.BatchSize = q, c, b
+	m.collectors = []metrics.Collector{m.Request, m.Outcomes, qv, cv, bv}
+	return m
+}
+
+// Collectors returns the replica's metrics for registration.
+func (m *Metrics) Collectors() []metrics.Collector { return m.collectors }
+
+// Metrics returns the replica's metrics.
+func (r *Replica) Metrics() *Metrics { return r.m }
+
+var opNames = map[booking.CmdType]string{
+	booking.CmdHold: "hold", booking.CmdConfirm: "confirm", booking.CmdRelease: "release",
+	booking.CmdSeedSlot: "seed", booking.CmdSeedPool: "seed", booking.CmdSetPolicy: "policy",
+}
+
+var codeNames = map[booking.Code]string{
+	booking.OK: "ok", booking.CodeNotFound: "not_found", booking.CodeSlotTaken: "slot_taken",
+	booking.CodeHoldExpired: "hold_expired", booking.CodePatientHasHold: "patient_has_hold",
+	booking.CodeBadRequest: "bad_request",
+}
+
+func (r *Replica) observe(op booking.CmdType, path string, start time.Time, res booking.Result, replay bool, err error) {
+	name := opNames[op]
+	r.m.Request.With(name, path).ObserveDuration(time.Since(start))
+	outcome := codeNames[res.Code]
+	switch {
+	case err != nil && core.IsNotLeader(err):
+		outcome = "not_leader"
+	case err != nil && IsRetryable(err):
+		outcome = "unknown"
+	case err != nil:
+		outcome = "error"
+	case replay:
+		outcome = "duplicate"
+	}
+	r.m.Outcomes.With(name, outcome).Inc()
 }
 
 // New starts a replica on top of a running node. The replica owns the node's
@@ -155,6 +224,7 @@ func New(node *core.Node, fsm *booking.FSM, cfg Config) *Replica {
 		// Request IDs must be unique across every leader that ever proposes,
 		// so the top 24 bits are random per process.
 		idPrefix: uint64(rand.New(rand.NewSource(time.Now().UnixNano())).Int63n(1<<24)) << 40,
+		m:        newMetrics(),
 		stopC:    make(chan struct{}),
 	}
 	r.wg.Add(3)
@@ -191,7 +261,9 @@ func (r *Replica) Stop() {
 // Submit runs one command through consensus and returns its result. Only the
 // leader accepts commands; other nodes return a core.NotLeaderError naming
 // the leader they know of.
-func (r *Replica) Submit(ctx context.Context, cmd booking.Command) (booking.Result, error) {
+func (r *Replica) Submit(ctx context.Context, cmd booking.Command) (res booking.Result, err error) {
+	start, path, replay := time.Now(), "log", false
+	defer func() { r.observe(cmd.Type, path, start, res, replay, err) }()
 	if s := r.node.Status(); s.Role != core.Leader {
 		return booking.Result{}, &core.NotLeaderError{Leader: s.Leader}
 	}
@@ -199,9 +271,10 @@ func (r *Replica) Submit(ctx context.Context, cmd booking.Command) (booking.Resu
 	var keys []string
 	if cmd.Type == booking.CmdHold && !r.cfg.DisableFastPath {
 		for {
-			res, decided, wait, ks := r.fastPath(cmd)
+			fres, decided, isReplay, wait, ks := r.fastPath(cmd)
 			if decided {
-				return res, nil
+				path, replay = "fast", isReplay
+				return fres, nil
 			}
 			if wait == nil {
 				keys = ks
@@ -218,7 +291,7 @@ func (r *Replica) Submit(ctx context.Context, cmd booking.Command) (booking.Resu
 			}
 		}
 	}
-	req := &request{cmd: cmd, resC: make(chan result, 1)}
+	req := &request{cmd: cmd, resC: make(chan result, 1), enqueued: time.Now()}
 	r.mu.Lock()
 	r.waiters[cmd.ReqID] = req
 	if len(keys) > 0 {
@@ -236,8 +309,8 @@ func (r *Replica) Submit(ctx context.Context, cmd booking.Command) (booking.Resu
 		return booking.Result{}, ErrStopped
 	}
 	select {
-	case res := <-req.resC:
-		return res.res, res.err
+	case out := <-req.resC:
+		return out.res, out.err
 	case <-ctx.Done():
 		// The command may still commit; a retry with the same key will see it.
 		r.forget(cmd.ReqID)
@@ -314,10 +387,13 @@ func (r *Replica) batcher() {
 
 		b := booking.Batch{Stamp: stamp, Cmds: make([]booking.Command, len(reqs))}
 		ids := make([]uint64, len(reqs))
+		proposed := time.Now()
 		for i, q := range reqs {
 			b.Cmds[i] = q.cmd
 			ids[i] = q.cmd.ReqID
+			r.m.Queue.ObserveDuration(proposed.Sub(q.enqueued))
 		}
+		r.m.BatchSize.Observe(float64(len(reqs)))
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		index, term, err := r.node.Propose(ctx, booking.EncodeBatch(b))
 		cancel()
@@ -333,11 +409,12 @@ func (r *Replica) batcher() {
 		}
 		r.batches.Add(1)
 		r.commands.Add(uint64(len(ids)))
+		bt := batch{index: index, term: term, ids: ids, proposed: proposed}
 		if index <= r.applied {
 			// Already applied before we got here; results were delivered.
-			r.finishLocked(batch{index: index, term: term, ids: ids})
+			r.finishLocked(bt)
 		} else {
-			r.pending = append(r.pending, batch{index: index, term: term, ids: ids})
+			r.pending = append(r.pending, bt)
 		}
 		r.mu.Unlock()
 	}
@@ -379,6 +456,7 @@ func (r *Replica) applier() {
 			}
 			r.applied = e.Index
 			for len(r.pending) > 0 && r.pending[0].index <= e.Index {
+				r.m.Consensus.ObserveDuration(time.Since(r.pending[0].proposed))
 				r.finishLocked(r.pending[0])
 				r.pending = r.pending[1:]
 			}

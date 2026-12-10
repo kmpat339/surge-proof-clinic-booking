@@ -86,12 +86,15 @@ func run(log *slog.Logger) error {
 	}
 	defer tr.Close()
 
-	node, err := core.NewNode(core.Config{
+	ncfg := core.Config{
 		ID: *id, Peers: wire.PeerIDs(rp), DataDir: *dataDir, Fsync: *fsync,
 		HeartbeatInterval: *heartbeat, ElectionTimeout: *election,
 		DisablePreVote: !*preVote, DisableCheckQuorum: !*quorum,
 		Logf: func(format string, args ...any) { log.Info(fmt.Sprintf(format, args...), "event", "raft") },
-	}, tr)
+	}
+	coreMetrics := server.NewCoreMetrics()
+	coreMetrics.Install(&ncfg)
+	node, err := core.NewNode(ncfg, tr)
 	if err != nil {
 		return fmt.Errorf("start node: %w", err)
 	}
@@ -101,6 +104,7 @@ func run(log *slog.Logger) error {
 
 	srv := server.New(rep, ap)
 	srv.Drops = tr.Dropped.Load
+	srv.Core = coreMetrics
 	httpSrv := &http.Server{Addr: *apiListen, Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second}
 	httpErr := make(chan error, 1)
 	go func() { httpErr <- httpSrv.ListenAndServe() }()

@@ -31,10 +31,10 @@ type inflight struct {
 //     concurrent with this request and may be ordered after it.
 //  3. A rejection or a replay changes no state, so answering it is a read.
 //     Granting a hold changes state and always goes through the log.
-func (r *Replica) fastPath(cmd booking.Command) (res booking.Result, decided bool, wait <-chan struct{}, keys []string) {
+func (r *Replica) fastPath(cmd booking.Command) (res booking.Result, decided, replay bool, wait <-chan struct{}, keys []string) {
 	s := r.node.Status()
 	if !s.LeaseValid(time.Now()) || r.fsm.Applied() < s.TermStart {
-		return booking.Result{}, false, nil, nil // can't trust local state: use the log
+		return booking.Result{}, false, false, nil, nil // can't trust local state: use the log
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -46,7 +46,7 @@ func (r *Replica) fastPath(cmd booking.Command) (res booking.Result, decided boo
 		} else {
 			r.fastRejects.Add(1)
 		}
-		return pc.Result, true, nil, nil
+		return pc.Result, true, pc.Replay, nil, nil
 	}
 
 	idemKey := ""
@@ -55,7 +55,7 @@ func (r *Replica) fastPath(cmd booking.Command) (res booking.Result, decided boo
 		// The same request (a client retry) is already in flight: wait for its
 		// answer instead of logging a duplicate.
 		if inf := r.inflight[idemKey]; inf != nil {
-			return booking.Result{}, false, inf.changed, nil
+			return booking.Result{}, false, false, inf.changed, nil
 		}
 	}
 	slotKey := "k:" + cmd.Clinic + "/" + cmd.ID
@@ -63,7 +63,7 @@ func (r *Replica) fastPath(cmd booking.Command) (res booking.Result, decided boo
 		// Slot: any in-flight hold will win it (or fail and free it).
 		// Pool: in-flight holds will use up to n doses.
 		if !pc.Pool || inf.n >= int(pc.Available) {
-			return booking.Result{}, false, inf.changed, nil
+			return booking.Result{}, false, false, inf.changed, nil
 		}
 	}
 	keys = []string{slotKey}
@@ -78,7 +78,7 @@ func (r *Replica) fastPath(cmd booking.Command) (res booking.Result, decided boo
 		}
 		inf.n++
 	}
-	return booking.Result{}, false, nil, keys
+	return booking.Result{}, false, false, nil, keys
 }
 
 // releaseKeysLocked marks a request's in-flight keys as finished and wakes

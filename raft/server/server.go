@@ -12,6 +12,7 @@ import (
 
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/booking"
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/core"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/metrics"
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/replica"
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/wire"
 	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore"
@@ -26,25 +27,34 @@ type Server struct {
 	Timeout time.Duration
 	// Drops, if set, reports messages the Raft transport dropped (for /status).
 	Drops func() uint64
+	// Core, if set, adds the Raft core's fsync and commit timings to /metrics.
+	Core *CoreMetrics
+
+	httpReqs *metrics.CounterVec
+	httpLat  *metrics.HistogramVec
 }
 
 // New creates the server for a replica. apiAddrs lets non-leaders tell
 // clients where the leader's API is.
 func New(rep *replica.Replica, apiAddrs map[string]string) *Server {
-	return &Server{rep: rep, apiAddrs: apiAddrs, Timeout: 5 * time.Second}
+	reqs, lat := newHTTPMetrics()
+	return &Server{rep: rep, apiAddrs: apiAddrs, Timeout: 5 * time.Second, httpReqs: reqs, httpLat: lat}
 }
 
 // Handler returns the HTTP routes.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST "+wire.PathHold, s.hold)
-	mux.HandleFunc("POST "+wire.PathConfirm, s.receipt(booking.CmdConfirm, "booked"))
-	mux.HandleFunc("POST "+wire.PathRelease, s.receipt(booking.CmdRelease, "released"))
-	mux.HandleFunc("GET "+wire.PathSlots, s.slots)
-	mux.HandleFunc("POST "+wire.PathSeed, s.seed)
-	mux.HandleFunc("POST "+wire.PathPolicy, s.policy)
-	mux.HandleFunc("GET "+wire.PathStatus, s.status)
-	mux.HandleFunc("GET "+wire.PathExport, s.export)
+	route := func(pattern string, h http.HandlerFunc) { mux.HandleFunc(pattern, s.instrument(pattern, h)) }
+	route("POST "+wire.PathHold, s.hold)
+	route("POST "+wire.PathConfirm, s.receipt(booking.CmdConfirm, "booked"))
+	route("POST "+wire.PathRelease, s.receipt(booking.CmdRelease, "released"))
+	route("GET "+wire.PathSlots, s.slots)
+	route("POST "+wire.PathSeed, s.seed)
+	route("POST "+wire.PathPolicy, s.policy)
+	route("GET "+wire.PathStatus, s.status)
+	route("GET "+wire.PathExport, s.export)
+	// Not counted in http_requests_total (scrapes and health checks are noise).
+	mux.Handle("GET "+wire.PathMetrics, s.registry().Handler())
 	mux.HandleFunc("GET "+wire.PathHealth, func(w http.ResponseWriter, _ *http.Request) {
 		// Cheap and local: the process is up. Leadership is in /status.
 		writeJSON(w, http.StatusOK, wire.OK{Status: "ok"})
