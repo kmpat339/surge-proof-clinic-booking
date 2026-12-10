@@ -51,7 +51,9 @@ func TestClosedLoopAgainstRaft(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ds := Dataset{RunID: "t1", Workload: Concentrated, Clinics: 1, SlotsPerClinic: 3000}
+	// Enough slots that a fast machine cannot sell out before the last stage
+	// (every stage must still grant holds).
+	ds := Dataset{RunID: "t1", Workload: Concentrated, Clinics: 1, SlotsPerClinic: 60000}
 	ctx := context.Background()
 	if err := tgt.Seed(ctx, ds); err != nil {
 		t.Fatal(err)
