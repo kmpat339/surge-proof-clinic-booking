@@ -22,13 +22,14 @@ locals {
 }
 
 module "network" {
-  source         = "./modules/network"
-  name           = var.project
-  region         = var.aws_region
-  vpc_cidr       = var.vpc_cidr
-  allowed_cidrs  = var.allowed_cidrs
-  operator_cidrs = var.operator_cidrs
-  container_port = var.container_port
+  source            = "./modules/network"
+  name              = var.project
+  region            = var.aws_region
+  vpc_cidr          = var.vpc_cidr
+  allowed_cidrs     = var.allowed_cidrs
+  operator_cidrs    = var.operator_cidrs
+  monitoring_public = var.monitoring_public
+  container_port    = var.container_port
 }
 
 module "ecr" {
@@ -131,6 +132,7 @@ module "monitoring" {
   private_subnet_ids = module.network.private_subnet_ids
   security_group_id  = module.network.monitoring_security_group_id
   alb_arn            = module.booking_service.alb_arn
+  public             = var.monitoring_public
   role_arn           = data.aws_iam_role.lab_role.arn
   log_retention_days = var.log_retention_days
 

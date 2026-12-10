@@ -25,6 +25,7 @@ Modes
   (none)          welcome screen: pick what to do
   deploy          create the stack, or update only what changed on a running one
   status          what is running, versions, URLs, settings, cost
+  grafana         open Grafana and Prometheus on localhost (private port-forward; Enter closes it)
   settings        change settings (saved in infra/terraform/clinic.auto.tfvars.json)
   creds           paste a new Learner Lab session (AWS Details → AWS CLI)
   tasks N         E1: run exactly N booking tasks, wait until all are healthy
@@ -90,7 +91,7 @@ func parse(argv []string) (options, error) {
 		}
 	}
 	switch o.mode {
-	case "", "help", "deploy", "status", "settings", "creds", "tasks", "fault", "destroy":
+	case "", "help", "deploy", "status", "grafana", "settings", "creds", "tasks", "fault", "destroy":
 		return o, nil
 	}
 	return o, fmt.Errorf("unknown mode %q", o.mode)
@@ -170,6 +171,8 @@ func (a *App) runMode(ctx context.Context, mode string, args []string) error {
 		return a.full(ctx, "deploy", a.deploy)
 	case "status":
 		return a.status(ctx)
+	case "grafana":
+		return a.grafana(ctx)
 	case "settings":
 		if len(a.opts.sets) > 0 || !a.ui.TTY() {
 			if err := a.applySets(a.opts.sets); err != nil {
@@ -257,6 +260,7 @@ func (a *App) welcome(ctx context.Context) error {
 		menu := huh.NewSelect[string]().Title("What do you want to do?").Options(
 			huh.NewOption("Deploy or update", "deploy"),
 			huh.NewOption("Status: what's running, URLs, cost", "status"),
+			huh.NewOption("Open Grafana and Prometheus (private port-forward)", "grafana"),
 			huh.NewOption("Change settings", "settings"),
 			huh.NewOption("Experiments: set booking task count (E1)", "tasks"),
 			huh.NewOption("Experiments: inject a fault (E5)", "fault"),
