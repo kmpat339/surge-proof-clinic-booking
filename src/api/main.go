@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore"
+	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore/dynamostore"
 	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore/memstore"
 )
 
@@ -45,8 +47,14 @@ func main() {
 	// one JSON log line per request goes to stdout (CloudWatch picks it up on ECS)
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
-	// for now the only store is the in-memory one, seeded with demo slots
-	s := &server{store: memstore.New(demoSlots())}
+	// pick the slot store from STORE_BACKEND; stop right away if it's misconfigured
+	store, backend, err := newStore(context.Background())
+	if err != nil {
+		logger.Error("can't set up slot store", "err", err)
+		os.Exit(1)
+	}
+	logger.Info("slot store ready", "backend", backend)
+	s := &server{store: store}
 
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
@@ -70,6 +78,36 @@ func main() {
 	if err := r.Run(":" + port); err != nil {
 		logger.Error("server stopped", "err", err)
 		os.Exit(1)
+	}
+}
+
+// newStore builds the slot store named by the STORE_BACKEND env var:
+//   - "memory" (default when unset): in-memory demo slots, for laptops, one server only
+//   - "dynamodb": the table in TABLE_NAME (required). DYNAMODB_ENDPOINT, if set,
+//     points at DynamoDB Local instead of AWS
+//   - "raft": placeholder until the Raft store is wired in (E6)
+//
+// Output: the store, the backend name (for the startup log), or an error.
+func newStore(ctx context.Context) (slotstore.Store, string, error) {
+	switch backend := os.Getenv("STORE_BACKEND"); backend {
+	case "", "memory":
+		return memstore.New(demoSlots()), "memory", nil
+	case "dynamodb":
+		table := os.Getenv("TABLE_NAME")
+		if table == "" {
+			return nil, "", errors.New("STORE_BACKEND=dynamodb needs TABLE_NAME")
+		}
+		db, err := dynamostore.NewClient(ctx, os.Getenv("DYNAMODB_ENDPOINT"))
+		if err != nil {
+			return nil, "", err
+		}
+		return dynamostore.New(db, table), "dynamodb", nil
+	case "raft":
+		// placeholder: Nishit's Raft client (a slotstore.Store that talks to the
+		// Raft nodes) gets plugged in here for E6
+		return nil, "", errors.New("STORE_BACKEND=raft: Raft store not wired in yet")
+	default:
+		return nil, "", fmt.Errorf("unknown STORE_BACKEND %q (want memory, dynamodb or raft)", backend)
 	}
 }
 
