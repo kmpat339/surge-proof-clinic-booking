@@ -114,7 +114,7 @@ type simEndpoint struct {
 	closed bool // guarded by net.mu
 }
 
-func (e *simEndpoint) Send(m Message)        { e.net.send(m) }
+func (e *simEndpoint) Send(m Message)       { e.net.send(m) }
 func (e *simEndpoint) Recv() <-chan Message { return e.recvC }
 
 func (e *simEndpoint) Close() error {
