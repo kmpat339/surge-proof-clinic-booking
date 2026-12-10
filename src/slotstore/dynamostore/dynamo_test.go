@@ -267,30 +267,35 @@ func TestHoldRetryAfterConfirm(t *testing.T) {
 }
 
 // E2 baseline: naive read-then-write lets many patients "win" the same slot,
-// because nothing re-checks the slot between the read and the write.
+// because nothing re-checks the slot between the read and the write. How many
+// depends on timing, so run up to 5 rounds (fresh slot each time) and require
+// at least one double-booking.
 func TestNaiveHoldDoubleBooks(t *testing.T) {
-	st := newTestStore(t, openSlot())
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	var winners atomic.Int64
+	for round := 1; round <= 5; round++ {
+		st := newTestStore(t, openSlot())
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var winners atomic.Int64
 
-	for i := 0; i < 100; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			<-start
-			if _, err := st.NaiveHold(context.Background(), "clinic-1", slotID, fmt.Sprintf("p%d", i), fmt.Sprintf("k%d", i)); err == nil {
-				winners.Add(1)
-			}
-		}(i)
-	}
-	close(start)
-	wg.Wait()
+		for i := 0; i < 100; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				if _, err := st.NaiveHold(context.Background(), "clinic-1", slotID, fmt.Sprintf("p%d", i), fmt.Sprintf("k%d", i)); err == nil {
+					winners.Add(1)
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
 
-	t.Logf("naive: %d of 100 patients were told they got the slot", winners.Load())
-	if winners.Load() <= 1 {
-		t.Fatalf("expected naive to double-book, got %d winner(s)", winners.Load())
+		t.Logf("naive, round %d: %d of 100 patients were told they got the slot", round, winners.Load())
+		if winners.Load() > 1 {
+			return // double-booked, as expected
+		}
 	}
+	t.Fatal("expected naive to double-book in at least 1 of 5 rounds")
 }
 
 // Naive still says "taken" when the slot was already held before it read.

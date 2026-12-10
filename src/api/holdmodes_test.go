@@ -93,14 +93,19 @@ func TestLockOneServerOneWinner(t *testing.T) {
 	}
 }
 
-// Four servers: each has its own lock, so requests on different servers still
-// overlap and several patients "win" the same slot.
+// Four servers: each has its own lock, so requests on different servers can
+// still overlap and several patients "win" the same slot. Whether they overlap
+// depends on timing, so a single race can come out clean by luck; run up to 5
+// rounds (fresh slot each time) and require at least one double-booking.
 func TestLockFourServersDoubleBooks(t *testing.T) {
-	dyn := newLockTestStore(t)
-	servers := []holdFunc{lockedHold(dyn), lockedHold(dyn), lockedHold(dyn), lockedHold(dyn)}
-	winners := raceServers(servers)
-	t.Logf("lock, 4 servers: %d winner(s)", winners)
-	if winners <= 1 {
-		t.Fatalf("expected the per-server lock to double-book across servers, got %d winner(s)", winners)
+	for round := 1; round <= 5; round++ {
+		dyn := newLockTestStore(t)
+		servers := []holdFunc{lockedHold(dyn), lockedHold(dyn), lockedHold(dyn), lockedHold(dyn)}
+		winners := raceServers(servers)
+		t.Logf("lock, 4 servers, round %d: %d winner(s)", round, winners)
+		if winners > 1 {
+			return // double-booked, as expected
+		}
 	}
+	t.Fatal("expected the per-server lock to double-book across servers in at least 1 of 5 rounds")
 }
