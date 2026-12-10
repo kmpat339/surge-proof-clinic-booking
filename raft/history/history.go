@@ -45,8 +45,8 @@ type Op struct {
 	Slot    string `json:"slot"` // slot ID or dose pool ID
 	Patient string `json:"patient,omitempty"`
 	Key     string `json:"key,omitempty"` // idempotency key (hold)
-	Start   int64  `json:"start"`         // unix nanoseconds, when the client sent it
-	End     int64  `json:"end"`           // unix nanoseconds, when the client got the answer
+	Start   int64  `json:"start"`         // unix nanoseconds (from Now), when the client sent it
+	End     int64  `json:"end"`           // unix nanoseconds (from Now), when the client got the answer
 	Outcome string `json:"outcome"`
 	// ExpiresAt is the hold receipt's expiry (hold ok) or the receipt sent
 	// (confirm/release); unix nanoseconds, 0 if none.

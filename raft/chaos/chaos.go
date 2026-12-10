@@ -192,9 +192,9 @@ type worker struct {
 	rng *rand.Rand
 }
 
-func (w *worker) record(op, slot, patient, key string, start time.Time, err error, exp time.Time, open []string) {
+func (w *worker) record(op, slot, patient, key string, start int64, err error, exp time.Time, open []string) {
 	o := history.Op{Client: w.id, Op: op, Clinic: clinic, Slot: slot, Patient: patient, Key: key,
-		Start: start.UnixNano(), End: time.Now().UnixNano(), Outcome: Outcome(err), Open: open}
+		Start: start, End: history.Now(), Outcome: Outcome(err), Open: open}
 	if !exp.IsZero() {
 		o.ExpiresAt = exp.UnixNano()
 	}
@@ -207,7 +207,7 @@ func (w *worker) record(op, slot, patient, key string, start time.Time, err erro
 func (w *worker) flow(patient string, targets []string) {
 	ctx := context.Background()
 	if w.rng.Intn(5) == 0 {
-		start := time.Now()
+		start := history.Now()
 		slots, err := w.cl.ListOpen(ctx, clinic, "covid")
 		var ids []string
 		for _, s := range slots {
@@ -217,11 +217,11 @@ func (w *worker) flow(patient string, targets []string) {
 	}
 	target := targets[w.rng.Intn(len(targets))]
 	key := fmt.Sprintf("%s-k", patient)
-	start := time.Now()
+	start := history.Now()
 	h, err := w.cl.Hold(ctx, clinic, target, patient, key)
 	w.record(history.OpHold, target, patient, key, start, err, h.ExpiresAt, nil)
 	if errors.Is(err, client.ErrUnavailable) {
-		start = time.Now()
+		start = history.Now()
 		h, err = w.cl.Hold(ctx, clinic, target, patient, key)
 		w.record(history.OpHold, target, patient, key, start, err, h.ExpiresAt, nil)
 	}
@@ -230,16 +230,16 @@ func (w *worker) flow(patient string, targets []string) {
 	}
 	switch r := w.rng.Intn(10); {
 	case r < 7:
-		start = time.Now()
+		start = history.Now()
 		err = w.cl.Confirm(ctx, h)
 		w.record(history.OpConfirm, target, patient, "", start, err, h.ExpiresAt, nil)
 		if errors.Is(err, client.ErrUnavailable) { // confirm is safe to retry
-			start = time.Now()
+			start = history.Now()
 			err = w.cl.Confirm(ctx, h)
 			w.record(history.OpConfirm, target, patient, "", start, err, h.ExpiresAt, nil)
 		}
 	case r < 9:
-		start = time.Now()
+		start = history.Now()
 		err = w.cl.Release(ctx, h)
 		w.record(history.OpRelease, target, patient, "", start, err, h.ExpiresAt, nil)
 	default:

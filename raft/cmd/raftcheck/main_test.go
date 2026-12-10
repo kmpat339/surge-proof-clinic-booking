@@ -64,9 +64,9 @@ func TestRaftcheckEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	record := func(client int, op, slot, patient string, start time.Time, err error, exp time.Time) {
+	record := func(client int, op, slot, patient string, start int64, err error, exp time.Time) {
 		o := history.Op{Client: client, Op: op, Clinic: "c1", Slot: slot, Patient: patient,
-			Start: start.UnixNano(), End: time.Now().UnixNano(), Outcome: outcome(err)}
+			Start: start, End: history.Now(), Outcome: outcome(err)}
 		if !exp.IsZero() {
 			o.ExpiresAt = exp.UnixNano()
 		}
@@ -83,13 +83,13 @@ func TestRaftcheckEndToEnd(t *testing.T) {
 				target = "pool"
 			}
 			time.Sleep(time.Duration(p%15) * 5 * time.Millisecond)
-			start := time.Now()
+			start := history.Now()
 			h, err := cl.Hold(ctx, "c1", target, patient, "k")
 			record(p, history.OpHold, target, patient, start, err, h.ExpiresAt)
 			if err != nil {
 				return
 			}
-			start = time.Now()
+			start = history.Now()
 			err = cl.Confirm(ctx, h)
 			record(p, history.OpConfirm, target, patient, start, err, h.ExpiresAt)
 		}(p)
