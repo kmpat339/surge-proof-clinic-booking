@@ -113,13 +113,18 @@ func newRouter(s *server, logger *slog.Logger) *gin.Engine {
 // newStore builds the slot store named by the STORE_BACKEND env var:
 //   - "memory" (default when unset): in-memory demo slots, for laptops, one server only
 //   - "dynamodb": the table in TABLE_NAME (required). DYNAMODB_ENDPOINT, if set,
-//     points at DynamoDB Local instead of AWS
+//     points at DynamoDB Local instead of AWS. HOLD_MODE picks E2's hold approach
 //   - "raft": placeholder until the Raft store is wired in (E6)
 //
-// Output: the store, the backend name (for the startup log), or an error.
+// Output: the store, a description for the startup log, or an error.
 func newStore(ctx context.Context) (slotstore.Store, string, error) {
 	switch backend := os.Getenv("STORE_BACKEND"); backend {
 	case "", "memory":
+		// E2's naive/lock modes only exist for DynamoDB; refuse them here so a run
+		// can't silently use the normal hold while claiming to test another mode
+		if mode := os.Getenv("HOLD_MODE"); mode != "" && mode != "conditional" {
+			return nil, "", fmt.Errorf("HOLD_MODE=%s needs STORE_BACKEND=dynamodb", mode)
+		}
 		// demo size comes from the env, so load tests can ask for more slots (single task only)
 		clinics, perType := envInt("SEED_CLINICS", 3), envInt("SEED_SLOTS_PER_TYPE", 8)
 		return memstore.New(demoSlots(clinics, perType)), "memory", nil
@@ -132,7 +137,11 @@ func newStore(ctx context.Context) (slotstore.Store, string, error) {
 		if err != nil {
 			return nil, "", err
 		}
-		return dynamostore.New(db, table), "dynamodb", nil
+		store, mode, err := withHoldMode(dynamostore.New(db, table))
+		if err != nil {
+			return nil, "", err
+		}
+		return store, "dynamodb, hold_mode=" + mode, nil
 	case "raft":
 		// placeholder: Nishit's Raft client (a slotstore.Store that talks to the
 		// Raft nodes) gets plugged in here for E6

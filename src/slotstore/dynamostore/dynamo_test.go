@@ -265,3 +265,45 @@ func TestHoldRetryAfterConfirm(t *testing.T) {
 		t.Fatalf("slot must stay booked, got %+v", open)
 	}
 }
+
+// E2 baseline: naive read-then-write lets many patients "win" the same slot,
+// because nothing re-checks the slot between the read and the write.
+func TestNaiveHoldDoubleBooks(t *testing.T) {
+	st := newTestStore(t, openSlot())
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var winners atomic.Int64
+
+	for i := 0; i < 100; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			if _, err := st.NaiveHold(context.Background(), "clinic-1", slotID, fmt.Sprintf("p%d", i), fmt.Sprintf("k%d", i)); err == nil {
+				winners.Add(1)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	t.Logf("naive: %d of 100 patients were told they got the slot", winners.Load())
+	if winners.Load() <= 1 {
+		t.Fatalf("expected naive to double-book, got %d winner(s)", winners.Load())
+	}
+}
+
+// Naive still says "taken" when the slot was already held before it read.
+func TestNaiveHoldSeesTakenSlot(t *testing.T) {
+	st := newTestStore(t, openSlot())
+	ctx := context.Background()
+	if _, err := st.Hold(ctx, "clinic-1", slotID, "p1", "k1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.NaiveHold(ctx, "clinic-1", slotID, "p2", "k2"); !errors.Is(err, slotstore.ErrSlotTaken) {
+		t.Fatalf("expected ErrSlotTaken, got %v", err)
+	}
+	if _, err := st.NaiveHold(ctx, "clinic-1", "nope", "p2", "k2"); !errors.Is(err, slotstore.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+}
