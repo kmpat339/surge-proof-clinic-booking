@@ -1,0 +1,211 @@
+// Package localcluster runs a 3-node Raft slot store inside one process for
+// tests: Raft traffic goes over core.SimNetwork (so tests can cut links), and
+// each node serves the real HTTP API on a fixed localhost address (so a node
+// can be killed and restarted at the same address, like a real server).
+package localcluster
+
+import (
+	"net"
+	"net/http"
+	"path/filepath"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/booking"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/core"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/replica"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/server"
+)
+
+// Options tune the cluster. Zero values get test-speed defaults.
+type Options struct {
+	Heartbeat, ElectionTimeout time.Duration
+	Replica                    replica.Config
+	// Wrap, if set, wraps each node's HTTP handler (e.g. to inject faults).
+	Wrap func(id string, h http.Handler) http.Handler
+}
+
+// Cluster is a running 3-node cluster.
+type Cluster struct {
+	t    testing.TB
+	opts Options
+	dir  string
+	Net  *core.SimNetwork
+	IDs  []string
+	Addr map[string]string // node ID -> HTTP API address (host:port)
+
+	mu    sync.Mutex
+	nodes map[string]*node
+}
+
+type node struct {
+	rep *replica.Replica
+	srv *http.Server
+	ln  net.Listener
+}
+
+// Start launches a 3-node cluster and registers cleanup with t.
+func Start(t testing.TB, opts Options) *Cluster {
+	t.Helper()
+	if opts.Heartbeat == 0 {
+		opts.Heartbeat = 20 * time.Millisecond
+	}
+	if opts.ElectionTimeout == 0 {
+		opts.ElectionTimeout = 200 * time.Millisecond
+	}
+	c := &Cluster{t: t, opts: opts, dir: t.TempDir(), Net: core.NewSimNetwork(1),
+		IDs: []string{"n1", "n2", "n3"}, Addr: map[string]string{}, nodes: map[string]*node{}}
+	for _, id := range c.IDs {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Addr[id] = ln.Addr().String()
+		c.startWith(id, ln)
+	}
+	t.Cleanup(func() {
+		for _, id := range c.IDs {
+			c.Kill(id)
+		}
+	})
+	return c
+}
+
+// Addrs returns every node's API address, in ID order.
+func (c *Cluster) Addrs() []string {
+	out := make([]string, len(c.IDs))
+	for i, id := range c.IDs {
+		out[i] = c.Addr[id]
+	}
+	return out
+}
+
+func (c *Cluster) startWith(id string, ln net.Listener) {
+	c.t.Helper()
+	n, err := core.NewNode(core.Config{ID: id, Peers: c.IDs, DataDir: filepath.Join(c.dir, id),
+		HeartbeatInterval: c.opts.Heartbeat, ElectionTimeout: c.opts.ElectionTimeout}, c.Net.Transport(id))
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	rep := replica.New(n, booking.NewFSM(), c.opts.Replica)
+	var h http.Handler = server.New(rep, c.Addr).Handler()
+	if c.opts.Wrap != nil {
+		h = c.opts.Wrap(id, h)
+	}
+	srv := &http.Server{Handler: h}
+	go srv.Serve(ln)
+	c.mu.Lock()
+	c.nodes[id] = &node{rep: rep, srv: srv, ln: ln}
+	c.mu.Unlock()
+}
+
+// Kill stops a node abruptly: its HTTP connections drop and Raft stops.
+func (c *Cluster) Kill(id string) {
+	c.mu.Lock()
+	n := c.nodes[id]
+	delete(c.nodes, id)
+	c.mu.Unlock()
+	if n == nil {
+		return
+	}
+	n.srv.Close()
+	n.rep.Node().Stop()
+	n.rep.Stop()
+}
+
+// Restart brings a killed node back at the same address; it replays its WAL.
+func (c *Cluster) Restart(id string) {
+	c.t.Helper()
+	var ln net.Listener
+	var err error
+	for i := 0; i < 50; i++ { // the old socket may take a moment to free up
+		if ln, err = net.Listen("tcp", c.Addr[id]); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.startWith(id, ln)
+}
+
+// Replica returns a running node's replica (nil if killed).
+func (c *Cluster) Replica(id string) *replica.Replica {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if n := c.nodes[id]; n != nil {
+		return n.rep
+	}
+	return nil
+}
+
+// Leader waits for a node that is leader with a valid lease and returns its ID.
+func (c *Cluster) Leader(timeout time.Duration) string {
+	c.t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		c.mu.Lock()
+		for id, n := range c.nodes {
+			if s := n.rep.Node().Status(); s.Role == core.Leader && s.LeaseValid(time.Now()) {
+				c.mu.Unlock()
+				return id
+			}
+		}
+		c.mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+	}
+	c.t.Fatal("no leader")
+	return ""
+}
+
+// Converge waits until every running node has applied the leader's commit
+// index, checks their states are identical and the invariants hold, and
+// returns the common state.
+func (c *Cluster) Converge(timeout time.Duration) booking.Dump {
+	c.t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		c.mu.Lock()
+		var commit uint64
+		for _, n := range c.nodes {
+			if s := n.rep.Node().Status(); s.Role == core.Leader {
+				commit = s.Commit
+			}
+		}
+		var dumps []booking.Dump
+		ok := commit > 0
+		for _, n := range c.nodes {
+			if n.rep.FSM().Applied() != commit {
+				ok = false
+			}
+			dumps = append(dumps, n.rep.FSM().Export())
+		}
+		var invErr error
+		if ok {
+			for _, n := range c.nodes {
+				if err := n.rep.FSM().CheckInvariants(); err != nil && invErr == nil {
+					invErr = err
+				}
+			}
+		}
+		c.mu.Unlock()
+		if ok {
+			if invErr != nil {
+				c.t.Fatal(invErr)
+			}
+			for i := 1; i < len(dumps); i++ {
+				if !reflect.DeepEqual(dumps[0], dumps[i]) {
+					c.t.Fatalf("replicas diverged:\n%+v\n%+v", dumps[0], dumps[i])
+				}
+			}
+			return dumps[0]
+		}
+		if time.Now().After(deadline) {
+			c.t.Fatalf("cluster did not converge (leader commit %d)", commit)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
