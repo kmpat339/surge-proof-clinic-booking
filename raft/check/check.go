@@ -41,6 +41,11 @@ type Report struct {
 	ConfirmedBookings int `json:"confirmed_bookings"` // distinct (slot, patient) told "confirmed"
 	UnknownOutcomes   int `json:"unknown_outcomes"`   // ops whose result the client never learned
 
+	// Linearizability (Porcupine): "ok", "illegal", "unknown" (timed out), or
+	// "" if not run.
+	Linearizable    string `json:"linearizable,omitempty"`
+	LinearizableOps int    `json:"linearizable_ops,omitempty"`
+
 	DoubleBookings []string `json:"double_bookings"`
 	Oversold       []string `json:"oversold"`
 	LostBookings   []string `json:"lost_bookings"`
@@ -51,6 +56,9 @@ type Report struct {
 func (r *Report) Violations() int {
 	n := len(r.StateProblem) + len(r.DoubleBookings) + len(r.Oversold) + len(r.LostBookings) + len(r.Phantom)
 	if r.Replicas > 1 && !r.ReplicasAgree {
+		n++
+	}
+	if r.Linearizable == "illegal" {
 		n++
 	}
 	return n

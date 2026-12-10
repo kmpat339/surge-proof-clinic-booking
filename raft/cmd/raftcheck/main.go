@@ -6,6 +6,9 @@
 //	raftcheck -nodes 10.0.1.10:7000,10.0.2.10:7000,10.0.3.10:7000 -history run1.jsonl -out run1-check.json
 //	raftcheck -state dynamodb-export.json -history run1.jsonl      (any store exported to the same JSON)
 //
+// With a history it also checks linearizability with Porcupine (-linearizable,
+// on by default) and can write Porcupine's HTML visualization (-viz).
+//
 // Exit status: 0 = pass, 1 = violations found, 2 = could not run the check.
 package main
 
@@ -24,6 +27,7 @@ import (
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/check"
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/client"
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/history"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/linearize"
 )
 
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
@@ -36,6 +40,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	histPaths := fs.String("history", "", "client history file(s), comma-separated")
 	wait := fs.Duration("wait", 30*time.Second, "how long to wait for replicas to apply the same log")
 	out := fs.String("out", "", "write the JSON report here")
+	lin := fs.Bool("linearizable", true, "check the history for linearizability with Porcupine")
+	linTimeout := fs.Duration("lin-timeout", 5*time.Minute, "give up on the linearizability check after this long (result: unknown)")
+	viz := fs.String("viz", "", "write Porcupine's HTML visualization of the linearizability check here")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -75,6 +82,20 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		check.History(&rep, final, ops)
+		if *lin {
+			totals := map[string]int{}
+			for _, p := range final.Pools {
+				totals[p.Clinic+"/"+p.ID] = int(p.Total)
+			}
+			res := linearize.Check(ops, totals, *linTimeout)
+			rep.Linearizable, rep.LinearizableOps = strings.ToLower(string(res.Verdict)), res.Operations
+			fmt.Fprintf(stdout, "linearizability: %s (%d ops over %d keys, %v)\n", res.Verdict, res.Operations, res.Keys, res.Took.Round(time.Millisecond))
+			if *viz != "" {
+				if err := res.Visualize(*viz); err != nil {
+					fmt.Fprintf(stderr, "raftcheck: visualization: %v\n", err)
+				}
+			}
+		}
 	}
 	check.Finish(&rep)
 	printReport(stdout, &rep)
@@ -155,6 +176,9 @@ func printReport(w io.Writer, r *check.Report) {
 			fmt.Fprintf(w, ", unreachable %v", r.Unreachable)
 		}
 		fmt.Fprintln(w)
+	}
+	if r.Linearizable != "" {
+		fmt.Fprintf(w, "  linearizable:       %s\n", r.Linearizable)
 	}
 	fmt.Fprintf(w, "  slots:              %d (booked %d, held %d)\n", r.Slots, r.SlotsBooked, r.SlotsHeld)
 	fmt.Fprintf(w, "  dose pools:         %d (booked %d, held %d, left %d)\n", r.Pools, r.DosesBooked, r.DosesHeld, r.DosesLeft)

@@ -114,7 +114,7 @@ func TestRaftcheckEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(b, &rep); err != nil {
 		t.Fatal(err)
 	}
-	if !rep.Pass || rep.Replicas != 3 || !rep.ReplicasAgree || rep.ConfirmedBookings != 30 {
+	if !rep.Pass || rep.Replicas != 3 || !rep.ReplicasAgree || rep.ConfirmedBookings != 30 || rep.Linearizable != "ok" {
 		t.Fatalf("report: %+v", rep)
 	}
 
