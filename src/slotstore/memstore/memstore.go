@@ -1,30 +1,33 @@
-// Package memstore holds two tiny in-memory versions of Hold, used only by
-// E2's preliminary race test: a naive one (read, then write) and an atomic one
-// (check and write in one step). They are not full slot stores.
+// Package memstore keeps slots in a Go map instead of a database.
+//   - Store is a full slot store (Hold, Confirm, Release, ListOpen) for running
+//     the booking API locally and in tests. It only works for one server,
+//     because each server would have its own map.
+//   - Naive only has Hold, and exists for E2's race test (read, then write).
 package memstore
 
 import (
 	"context"
+	"sort"
 	"sync"
 	"time"
 
 	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore"
 )
 
-// store is the shared slot table both versions use.
-type store struct {
+// table is the shared slot map (plus its lock) both versions use.
+type table struct {
 	mu    sync.Mutex                 // guards every read/write of slots
 	slots map[string]*slotstore.Slot // keyed by "clinic/slot"
 }
 
-// newStore copies the given slots into a fresh table.
-func newStore(slots []slotstore.Slot) *store {
-	s := &store{slots: make(map[string]*slotstore.Slot, len(slots))}
+// newTable copies the given slots into a fresh table.
+func newTable(slots []slotstore.Slot) *table {
+	t := &table{slots: make(map[string]*slotstore.Slot, len(slots))}
 	for _, sl := range slots {
 		sl := sl // copy so each map entry gets its own slot
-		s.slots[key(sl.ClinicID, sl.SlotID)] = &sl
+		t.slots[key(sl.ClinicID, sl.SlotID)] = &sl
 	}
-	return s
+	return t
 }
 
 // key builds the map key for one slot, e.g. "clinic-1/10:30".
@@ -33,14 +36,14 @@ func key(clinicID, slotID string) string { return clinicID + "/" + slotID }
 // Naive holds a slot the way a careless server would: one call to read the
 // status, a gap, then a second call to write "held" without checking again.
 type Naive struct {
-	*store               // embedded so the two versions share the same slot table
+	*table               // embedded so the two versions share the same slot table
 	Gap    time.Duration // time between the read and the write (a database round trip)
 }
 
 // NewNaive builds a naive store over the given slots.
 // Input: slots to seed, and the read-to-write gap. Output: the store.
 func NewNaive(slots []slotstore.Slot, gap time.Duration) *Naive {
-	return &Naive{store: newStore(slots), Gap: gap}
+	return &Naive{table: newTable(slots), Gap: gap}
 }
 
 // Hold reads the slot, waits Gap, then writes "held" without re-checking.
@@ -74,40 +77,131 @@ func (n *Naive) Hold(ctx context.Context, clinicID, slotID, patientID, idempoten
 	return slotstore.Hold{ClinicID: clinicID, SlotID: slotID, PatientID: patientID, ExpiresAt: until}, nil
 }
 
-// Atomic holds a slot by checking and writing in one step, the in-memory
-// stand-in for DynamoDB's conditional write ("set held only if still open").
-type Atomic struct {
-	*store // embedded so the two versions share the same slot table
+// Store is a full in-memory slot store. Every method checks and writes in one
+// critical section, the in-memory stand-in for DynamoDB's conditional write
+// ("set held only if still open").
+type Store struct {
+	*table                           // embedded so the two versions share the same slot table
+	idem   map[string]slotstore.Hold // idempotency key -> the receipt its first Hold returned
 }
 
-// NewAtomic builds an atomic store over the given slots.
+// compile-time check: the build fails if Store stops matching the slotstore.Store interface
+var _ slotstore.Store = (*Store)(nil)
+
+// New builds an in-memory store over the given slots.
 // Input: slots to seed. Output: the store.
-func NewAtomic(slots []slotstore.Slot) *Atomic {
-	return &Atomic{store: newStore(slots)}
+func New(slots []slotstore.Slot) *Store {
+	return &Store{table: newTable(slots), idem: make(map[string]slotstore.Hold)}
 }
 
-// Hold checks that the slot is open and marks it held in one critical section.
-// Input: clinic, slot, patient, idempotency key (ignored here).
-// Output: a Hold receipt, or ErrNotFound / ErrSlotTaken.
-func (a *Atomic) Hold(ctx context.Context, clinicID, slotID, patientID, idempotencyKey string) (slotstore.Hold, error) {
-	until := time.Now().Add(slotstore.HoldDuration)
+// available reports whether a slot can be held right now: it is open, or its
+// old hold has run out (expiry is checked here, nothing cleans up old holds).
+func available(s *slotstore.Slot, now time.Time) bool {
+	return s.Status == slotstore.StatusOpen ||
+		(s.Status == slotstore.StatusHeld && now.After(s.HoldUntil))
+}
+
+// Hold reserves a slot for HoldDuration if it is open or its old hold expired.
+// Input: clinic, slot, patient, idempotency key (empty = no retry protection).
+// Output: a Hold receipt, or ErrNotFound / ErrSlotTaken. A retry with a key
+// that already succeeded gets the first receipt back instead of holding again.
+func (m *Store) Hold(ctx context.Context, clinicID, slotID, patientID, idempotencyKey string) (slotstore.Hold, error) {
+	now := time.Now()
 
 	// one lock around both the check and the claim, so no one can sneak in between
-	a.mu.Lock()
-	defer a.mu.Unlock() // unlock on every return path below
+	m.mu.Lock()
+	defer m.mu.Unlock() // unlock on every return path below
 
-	s, ok := a.slots[key(clinicID, slotID)]
+	// seen this key before = a retry, so hand back the same receipt
+	if h, seen := m.idem[idempotencyKey]; seen && idempotencyKey != "" {
+		return h, nil
+	}
+
+	s, ok := m.slots[key(clinicID, slotID)]
 	if !ok {
 		return slotstore.Hold{}, slotstore.ErrNotFound
 	}
-	if s.Status != slotstore.StatusOpen {
-		return slotstore.Hold{}, slotstore.ErrSlotTaken // someone already claimed it
+	if !available(s, now) {
+		return slotstore.Hold{}, slotstore.ErrSlotTaken // someone else holds or booked it
 	}
 
 	// still holding the lock: claim the slot for this patient
+	until := now.Add(slotstore.HoldDuration)
 	s.Status = slotstore.StatusHeld
 	s.HeldBy = patientID
 	s.HoldUntil = until
 
-	return slotstore.Hold{ClinicID: clinicID, SlotID: slotID, PatientID: patientID, ExpiresAt: until}, nil
+	h := slotstore.Hold{ClinicID: clinicID, SlotID: slotID, PatientID: patientID, ExpiresAt: until}
+	if idempotencyKey != "" {
+		m.idem[idempotencyKey] = h // remember the result so a retry gets it back
+	}
+	return h, nil
+}
+
+// ListOpen returns the slots of one type at a clinic that can be held now.
+// Input: clinicID, apptType. Output: those slots sorted by slot ID (may be empty).
+// A slot whose hold expired is returned as open.
+func (m *Store) ListOpen(ctx context.Context, clinicID, apptType string) ([]slotstore.Slot, error) {
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	open := []slotstore.Slot{} // empty list, not nil, so the API returns [] instead of null
+	for _, s := range m.slots {
+		if s.ClinicID != clinicID || s.Type != apptType || !available(s, now) {
+			continue
+		}
+		// copy the slot (so callers can't change the map) and show it as open
+		c := *s
+		c.Status, c.HeldBy, c.HoldUntil = slotstore.StatusOpen, "", time.Time{}
+		open = append(open, c)
+	}
+
+	// map order is random, so sort to get a stable order (slot IDs are times)
+	sort.Slice(open, func(i, j int) bool { return open[i].SlotID < open[j].SlotID })
+	return open, nil
+}
+
+// Confirm turns a live hold into a booking.
+// Input: the Hold receipt. Output: nil, or ErrHoldExpired if the hold ran out,
+// belongs to someone else, or the slot doesn't exist. Confirming a slot this
+// patient already booked returns nil, so a retry after a lost reply is safe.
+func (m *Store) Confirm(ctx context.Context, h slotstore.Hold) error {
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	s, ok := m.slots[key(h.ClinicID, h.SlotID)]
+	if !ok {
+		return slotstore.ErrHoldExpired
+	}
+
+	mine := s.HeldBy == h.PatientID
+	switch {
+	case s.Status == slotstore.StatusBooked && mine:
+		return nil // already booked by this patient: a retry, report success again
+	case s.Status == slotstore.StatusHeld && mine && now.Before(s.HoldUntil):
+		s.Status = slotstore.StatusBooked
+		s.HoldUntil = time.Time{} // bookings don't expire
+		return nil
+	}
+	return slotstore.ErrHoldExpired
+}
+
+// Release gives a held slot back to the pool early.
+// Input: the Hold receipt. Output: nil, or ErrHoldExpired if this patient no
+// longer has a live hold on it (expired, booked, or someone else's).
+func (m *Store) Release(ctx context.Context, h slotstore.Hold) error {
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	s, ok := m.slots[key(h.ClinicID, h.SlotID)]
+	if !ok || s.Status != slotstore.StatusHeld || s.HeldBy != h.PatientID || !now.Before(s.HoldUntil) {
+		return slotstore.ErrHoldExpired
+	}
+
+	// back to open, with no owner and no expiry
+	s.Status, s.HeldBy, s.HoldUntil = slotstore.StatusOpen, "", time.Time{}
+	return nil
 }

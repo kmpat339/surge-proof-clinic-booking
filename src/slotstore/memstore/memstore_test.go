@@ -67,10 +67,98 @@ func TestNaiveHoldDoubleBooks(t *testing.T) {
 
 // The atomic store must give the slot to exactly one patient.
 func TestAtomicHoldOneWinner(t *testing.T) {
-	atomicStore := NewAtomic(oneSlot)
+	atomicStore := New(oneSlot) // the full store: check and write under one lock
 	winners := race(t, atomicStore.Hold, patients)
 	t.Logf("atomic: %d of %d patients were told they got the slot", winners, patients)
 	if winners != 1 {
 		t.Errorf("expected exactly 1 winner, got %d", winners)
+	}
+}
+
+// expiredSlot is a slot patient-old held, but the hold ran out a minute ago.
+func expiredSlot() []slotstore.Slot {
+	s := oneSlot[0]
+	s.Status = slotstore.StatusHeld
+	s.HeldBy = "patient-old"
+	s.HoldUntil = time.Now().Add(-time.Minute)
+	return []slotstore.Slot{s}
+}
+
+// A slot whose hold expired can be held by someone new, and shows in ListOpen.
+func TestExpiredHoldIsAvailable(t *testing.T) {
+	st := New(expiredSlot())
+	ctx := context.Background()
+
+	open, _ := st.ListOpen(ctx, "clinic-1", "covid-vaccine")
+	if len(open) != 1 || open[0].Status != slotstore.StatusOpen {
+		t.Fatalf("expected the expired slot listed as open, got %+v", open)
+	}
+	if _, err := st.Hold(ctx, "clinic-1", oneSlot[0].SlotID, "patient-new", "k1"); err != nil {
+		t.Fatalf("expected hold on expired slot to work, got %v", err)
+	}
+	// and the old owner can't confirm their dead hold anymore
+	old := slotstore.Hold{ClinicID: "clinic-1", SlotID: oneSlot[0].SlotID, PatientID: "patient-old"}
+	if err := st.Confirm(ctx, old); !errors.Is(err, slotstore.ErrHoldExpired) {
+		t.Fatalf("expected ErrHoldExpired for old owner, got %v", err)
+	}
+}
+
+// Retrying Hold with the same key returns the same receipt; a new key is rejected.
+func TestHoldIdempotencyKey(t *testing.T) {
+	st := New(oneSlot)
+	ctx := context.Background()
+
+	first, err := st.Hold(ctx, "clinic-1", oneSlot[0].SlotID, "patient-1", "key-A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry, err := st.Hold(ctx, "clinic-1", oneSlot[0].SlotID, "patient-1", "key-A")
+	if err != nil || retry != first {
+		t.Fatalf("retry: expected same receipt %+v, got %+v, %v", first, retry, err)
+	}
+	if _, err := st.Hold(ctx, "clinic-1", oneSlot[0].SlotID, "patient-2", "key-B"); !errors.Is(err, slotstore.ErrSlotTaken) {
+		t.Fatalf("expected ErrSlotTaken for a different patient, got %v", err)
+	}
+}
+
+// Confirm twice (a retry after a lost reply) succeeds both times; nobody else can confirm.
+func TestConfirmRetryIsSafe(t *testing.T) {
+	st := New(oneSlot)
+	ctx := context.Background()
+
+	h, _ := st.Hold(ctx, "clinic-1", oneSlot[0].SlotID, "patient-1", "key-A")
+	if err := st.Confirm(ctx, h); err != nil {
+		t.Fatalf("first confirm: %v", err)
+	}
+	if err := st.Confirm(ctx, h); err != nil {
+		t.Fatalf("retried confirm should succeed, got %v", err)
+	}
+	other := h
+	other.PatientID = "patient-2"
+	if err := st.Confirm(ctx, other); !errors.Is(err, slotstore.ErrHoldExpired) {
+		t.Fatalf("expected ErrHoldExpired for another patient, got %v", err)
+	}
+	if open, _ := st.ListOpen(ctx, "clinic-1", "covid-vaccine"); len(open) != 0 {
+		t.Fatalf("booked slot should not be listed, got %+v", open)
+	}
+}
+
+// Release puts a held slot back in the list; releasing twice fails.
+func TestReleaseReopensSlot(t *testing.T) {
+	st := New(oneSlot)
+	ctx := context.Background()
+
+	h, _ := st.Hold(ctx, "clinic-1", oneSlot[0].SlotID, "patient-1", "key-A")
+	if open, _ := st.ListOpen(ctx, "clinic-1", "covid-vaccine"); len(open) != 0 {
+		t.Fatalf("held slot should not be listed, got %+v", open)
+	}
+	if err := st.Release(ctx, h); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if open, _ := st.ListOpen(ctx, "clinic-1", "covid-vaccine"); len(open) != 1 {
+		t.Fatalf("released slot should be listed again, got %+v", open)
+	}
+	if err := st.Release(ctx, h); !errors.Is(err, slotstore.ErrHoldExpired) {
+		t.Fatalf("second release: expected ErrHoldExpired, got %v", err)
 	}
 }
