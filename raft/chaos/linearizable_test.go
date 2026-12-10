@@ -46,6 +46,23 @@ func TestChaosHistoriesAreLinearizable(t *testing.T) {
 	}
 }
 
+// Linearizability must also hold when nodes recover from snapshots.
+func TestChaosWithSnapshotsIsLinearizable(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipped in -short mode")
+	}
+	for _, seed := range seeds() {
+		t.Run(fmt.Sprintf("seed%d", seed), func(t *testing.T) {
+			res := Run(t, Options{Seed: 300 + seed, Workers: 8, Duration: 3 * time.Second, SnapshotEntries: 40})
+			lin := linearize.Check(res.Ops, poolTotals(res.Final), 2*time.Minute)
+			t.Logf("%d history ops, %d snapshots taken, %d installed: %s", len(res.Ops), res.SnapshotsTaken, res.SnapshotsInstalled, lin.Verdict)
+			if lin.Verdict != porcupine.Ok {
+				t.Fatalf("history is %s; faults %v", lin.Verdict, res.Faults)
+			}
+		})
+	}
+}
+
 // The checker must have teeth on real data: insert ONE stale read into a real
 // history (a list that shows a confirmed-booked slot as open, shortly after
 // the booking completed) and it must be caught.

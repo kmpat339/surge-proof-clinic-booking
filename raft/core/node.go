@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -22,6 +23,9 @@ var (
 	// ErrDiskFailed means the WAL could not be written; the node halts, because
 	// continuing without durability would break Raft's safety argument.
 	ErrDiskFailed = errors.New("core: disk write failed")
+	// ErrCompactionBusy means a snapshot is already waiting to be processed;
+	// try again after applying more entries.
+	ErrCompactionBusy = errors.New("core: a snapshot is already queued")
 )
 
 // NotLeaderError is returned when a request reaches a node that is not the
@@ -61,6 +65,11 @@ type Status struct {
 	FollowerMatch map[string]uint64
 	Elections     uint64 // elections this node started
 	LeaderChanges uint64 // times this node saw a new leader
+	// SnapshotIndex is the last entry covered by this node's newest snapshot
+	// (0 = none). Entries at or below it may be gone from the log.
+	SnapshotIndex      uint64
+	SnapshotsSent      uint64 // leader: InstallSnapshot messages sent to followers
+	SnapshotsInstalled uint64 // follower: snapshots received from a leader and installed
 }
 
 // LeaseValid reports whether the leader can answer reads from its own state
@@ -98,8 +107,9 @@ type pendingAck struct {
 type replState uint8
 
 const (
-	probe     replState = iota // don't know where the follower's log matches; one message at a time
-	replicate                  // matched; stream entries optimistically (pipelining)
+	probe        replState = iota // don't know where the follower's log matches; one message at a time
+	replicate                     // matched; stream entries optimistically (pipelining)
+	snapshotting                  // needs entries we compacted away; an InstallSnapshot is on its way
 )
 
 // progress is the leader's view of one follower.
@@ -111,6 +121,18 @@ type progress struct {
 	recentActive bool     // heard from since the last CheckQuorum check
 	ackCtx       uint64   // highest round counter it echoed back
 	lastProgress time.Time
+	snapSent     time.Time // snapshotting: when the snapshot was sent (resent if no answer)
+}
+
+type compactReq struct {
+	index uint64
+	data  []byte
+}
+
+type snapSaved struct {
+	snap *Snapshot
+	took time.Duration
+	err  error
 }
 
 // Node is one Raft server.
@@ -156,16 +178,27 @@ type Node struct {
 	seqIndex    []seqIndex // op seq -> log length after that op (leader self-match)
 	pendingAcks []pendingAck
 
-	elections, leaderChanges uint64
+	// Snapshots. log[0] is a sentinel for the last compacted entry: its Index
+	// and Term are real, its Data is not kept.
+	snap          *Snapshot // newest snapshot (in memory, sent to lagging followers)
+	snapToDeliver *Snapshot // installed or recovered, not yet handed to the state machine
+	snapWriting   bool      // a local snapshot file is being written
+	snapQueued    *Snapshot // newer local snapshot waiting for that write to finish
+
+	elections, leaderChanges          uint64
+	snapshotsSent, snapshotsInstalled uint64
 
 	// --- channels ---
-	propC   chan proposal
-	readC   chan readRequest
-	applyC  chan []Entry
-	stopC   chan struct{}
-	doneC   chan struct{}
-	status  atomic.Pointer[Status]
-	stopErr atomic.Pointer[error]
+	propC      chan proposal
+	readC      chan readRequest
+	compactC   chan compactReq
+	snapSavedC chan snapSaved
+	applyC     chan []Entry
+	stopC      chan struct{}
+	doneC      chan struct{}
+	status     atomic.Pointer[Status]
+	stopErr    atomic.Pointer[error]
+	bg         sync.WaitGroup // snapshot writers
 }
 
 type seqIndex struct{ seq, index uint64 }
@@ -185,25 +218,37 @@ func NewNode(cfg Config, tr Transport) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	wal, rec, err := OpenWAL(cfg.DataDir, cfg.Fsync)
+	wal, rec, err := openWAL(cfg.DataDir, cfg.Fsync, cfg.SegmentBytes)
 	if err != nil {
 		return nil, err
 	}
+	sentinel := Entry{}
+	if rec.Snapshot != nil {
+		sentinel = Entry{Index: rec.Snapshot.Index, Term: rec.Snapshot.Term}
+	}
 	n := &Node{
-		cfg:       cfg,
-		tr:        tr,
-		disk:      newDisk(wal, cfg.OnFsync),
-		quorum:    len(cfg.Peers)/2 + 1,
-		rng:       rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(len(cfg.ID))<<32 ^ int64(hashString(cfg.ID)))),
-		hs:        rec.HardState,
-		role:      Follower,
-		log:       append([]Entry{{}}, rec.Entries...),
-		roundSent: make(map[uint64]time.Time),
-		propC:     make(chan proposal, 4096),
-		readC:     make(chan readRequest, 4096),
-		applyC:    make(chan []Entry, 1024),
-		stopC:     make(chan struct{}),
-		doneC:     make(chan struct{}),
+		cfg:        cfg,
+		tr:         tr,
+		disk:       newDisk(wal, cfg.OnFsync),
+		quorum:     len(cfg.Peers)/2 + 1,
+		rng:        rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(len(cfg.ID))<<32 ^ int64(hashString(cfg.ID)))),
+		hs:         rec.HardState,
+		role:       Follower,
+		log:        append([]Entry{sentinel}, rec.Entries...),
+		roundSent:  make(map[uint64]time.Time),
+		propC:      make(chan proposal, 4096),
+		readC:      make(chan readRequest, 4096),
+		compactC:   make(chan compactReq, 1),
+		snapSavedC: make(chan snapSaved, 1),
+		applyC:     make(chan []Entry, 1024),
+		stopC:      make(chan struct{}),
+		doneC:      make(chan struct{}),
+	}
+	if s := rec.Snapshot; s != nil {
+		// Everything in a snapshot is committed. The state machine starts
+		// from it; only the entries after it are replayed.
+		n.snap, n.snapToDeliver = s, s
+		n.commit = s.Index
 	}
 	n.durableIdx = n.lastIndex()
 	n.startedAt = time.Now()
@@ -223,9 +268,31 @@ func hashString(s string) uint32 {
 }
 
 // Applied delivers committed entries, in log order, exactly once per node
-// lifetime. After a restart, delivery starts again from index 1: with no
-// snapshots, the state machine is rebuilt by replaying the committed log.
+// lifetime. An entry of type EntrySnapshot means "replace your whole state
+// with this snapshot"; the entries after it continue from its Index+1. After a
+// restart, delivery starts with the newest snapshot on disk (if any) and then
+// replays the committed entries after it.
 func (n *Node) Applied() <-chan []Entry { return n.applyC }
+
+// Compact tells the node that data is the state machine's state after
+// applying every entry up to and including index. The node keeps it as its
+// snapshot (sent to followers that fall behind), writes it to disk in the
+// background, and then deletes the log before it. index must already have
+// been delivered by Applied().
+//
+// Compact never blocks: if an earlier snapshot is still waiting to be picked
+// up it returns ErrCompactionBusy, and the caller tries again later. A
+// snapshot older than the node's current one is ignored.
+func (n *Node) Compact(index uint64, data []byte) error {
+	select {
+	case n.compactC <- compactReq{index: index, data: data}:
+		return nil
+	case <-n.doneC:
+		return ErrStopped
+	default:
+		return ErrCompactionBusy
+	}
+}
 
 // Status returns the latest snapshot of this node.
 func (n *Node) Status() Status { return *n.status.Load() }
@@ -306,11 +373,13 @@ func (n *Node) run() {
 	defer ticker.Stop()
 	defer func() {
 		n.failPending(ErrStopped)
+		n.bg.Wait() // let a snapshot file write finish before closing the WAL
 		if err := n.disk.close(); err != nil && n.Err() == nil {
 			n.stopErr.Store(&err)
 		}
 	}()
 
+	n.deliverCommitted() // the recovered snapshot, if any
 	for {
 		select {
 		case <-n.stopC:
@@ -321,6 +390,15 @@ func (n *Node) run() {
 			n.handleProposals(p)
 		case r := <-n.readC:
 			n.handleRead(r)
+		case c := <-n.compactC:
+			n.handleCompact(c)
+		case s := <-n.snapSavedC:
+			if s.err != nil {
+				err := fmt.Errorf("%w: snapshot %d: %v", ErrDiskFailed, s.snap.Index, s.err)
+				n.stopErr.Store(&err)
+				return
+			}
+			n.onSnapshotSaved(s)
 		case <-n.disk.notify:
 			if errp := n.disk.err.Load(); errp != nil {
 				err := fmt.Errorf("%w: %v", ErrDiskFailed, *errp)
@@ -343,6 +421,10 @@ func (n *Node) publish() {
 		CommittedInTerm: n.role == Leader && n.term(n.commit) == n.hs.Term,
 		TermStart:       n.termStart,
 		Elections:       n.elections, LeaderChanges: n.leaderChanges,
+		SnapshotsSent: n.snapshotsSent, SnapshotsInstalled: n.snapshotsInstalled,
+	}
+	if n.snap != nil {
+		s.SnapshotIndex = n.snap.Index
 	}
 	if n.role != Leader {
 		s.LeaseUntil = time.Time{}
@@ -357,11 +439,21 @@ func (n *Node) publish() {
 }
 
 func (n *Node) deliverCommitted() {
+	if s := n.snapToDeliver; s != nil {
+		select {
+		case n.applyC <- []Entry{{Index: s.Index, Term: s.Term, Type: EntrySnapshot, Data: s.Data}}:
+			n.snapToDeliver = nil
+			n.delivered = s.Index
+		case <-n.stopC:
+			return
+		}
+	}
 	if n.delivered >= n.commit {
 		return
 	}
+	off := n.offset()
 	batch := make([]Entry, n.commit-n.delivered)
-	copy(batch, n.log[n.delivered+1:n.commit+1])
+	copy(batch, n.log[n.delivered+1-off:n.commit+1-off])
 	select {
 	case n.applyC <- batch:
 		n.delivered = n.commit
@@ -373,11 +465,17 @@ func (n *Node) deliverCommitted() {
 
 func (n *Node) lastIndex() uint64 { return n.log[len(n.log)-1].Index }
 
+// offset is the index of log[0]: the last compacted entry (0 = nothing compacted).
+func (n *Node) offset() uint64 { return n.log[0].Index }
+
+// term returns the term of entry i, or 0 if i is not in the log (beyond the
+// end, or compacted away below the sentinel).
 func (n *Node) term(i uint64) uint64 {
-	if i >= uint64(len(n.log)) {
+	off := n.offset()
+	if i < off || i-off >= uint64(len(n.log)) {
 		return 0
 	}
-	return n.log[i].Term
+	return n.log[i-off].Term
 }
 
 func (n *Node) lastTerm() uint64 { return n.term(n.lastIndex()) }
@@ -396,7 +494,7 @@ func (n *Node) appendLocal(truncFrom uint64, es []Entry) {
 		if truncFrom <= n.commit {
 			panic(fmt.Sprintf("raft %s: SAFETY VIOLATION: truncating committed index %d (commit=%d)", n.cfg.ID, truncFrom, n.commit))
 		}
-		n.log = n.log[:truncFrom]
+		n.log = n.log[:truncFrom-n.offset()]
 		if n.durableIdx >= truncFrom {
 			n.durableIdx = truncFrom - 1
 		}
@@ -623,14 +721,14 @@ func (n *Node) step(m Message) {
 				return
 			}
 			n.becomeFollower(m.Term, "")
-		case MsgApp, MsgHeartbeat:
+		case MsgApp, MsgHeartbeat, MsgSnap:
 			n.becomeFollower(m.Term, m.From)
 		default:
 			n.becomeFollower(m.Term, "")
 		}
 	case m.Term < n.hs.Term:
 		switch m.Type {
-		case MsgApp, MsgHeartbeat:
+		case MsgApp, MsgHeartbeat, MsgSnap:
 			// A deposed leader is still talking. Tell it our term so it steps down.
 			n.tr.Send(Message{Type: MsgAppResp, From: n.cfg.ID, To: m.From, Term: n.hs.Term, Reject: true, Index: m.Index})
 		case MsgPreVote:
@@ -646,6 +744,9 @@ func (n *Node) step(m Message) {
 	case MsgHeartbeat:
 		n.followLeader(m.From)
 		n.handleHeartbeat(m)
+	case MsgSnap:
+		n.followLeader(m.From)
+		n.handleSnapshot(m)
 	case MsgVote:
 		n.handleVote(m)
 	case MsgPreVote:
@@ -730,6 +831,14 @@ func (n *Node) handlePreVote(m Message) {
 func (n *Node) handleAppend(m Message) {
 	resp := Message{Type: MsgAppResp, From: n.cfg.ID, To: m.From, Term: n.hs.Term, Ctx: m.Ctx}
 
+	if m.Index < n.commit {
+		// An old message (sent before we caught up, or before we installed a
+		// snapshot). Everything up to our commit index matches the leader's
+		// log, so just tell it where we are.
+		resp.Index = n.commit
+		n.tr.Send(resp)
+		return
+	}
 	if m.Index > n.lastIndex() {
 		// We are missing entries before the ones sent; ask for our next index.
 		resp.Reject, resp.Index, resp.Hint = true, m.Index, n.lastIndex()+1
@@ -775,11 +884,100 @@ func (n *Node) handleAppend(m Message) {
 	}
 
 	resp.Index = lastNew
+	n.ackWhenDurable(resp)
+}
+
+// ackWhenDurable sends a follower acknowledgement once every disk operation
+// queued so far is durable (immediately if it already is).
+func (n *Node) ackWhenDurable(resp Message) {
 	if n.disk.done.Load() >= n.diskSeq {
 		n.tr.Send(resp)
 	} else {
-		// Acknowledge only after the entries are durable.
 		n.pendingAcks = append(n.pendingAcks, pendingAck{seq: n.diskSeq, msg: resp})
+	}
+}
+
+// handleSnapshot installs a snapshot from the leader (InstallSnapshot, §7).
+func (n *Node) handleSnapshot(m Message) {
+	resp := Message{Type: MsgAppResp, From: n.cfg.ID, To: m.From, Term: n.hs.Term, Ctx: m.Ctx}
+	if m.Index <= n.commit {
+		resp.Index = n.commit // we already have all of it
+		n.tr.Send(resp)
+		return
+	}
+	if n.term(m.Index) == m.LogTerm {
+		// Our log already contains the snapshot's last entry, so it matches the
+		// leader's up to there: keep it and just learn the commit index.
+		n.commit = m.Index
+		resp.Index = m.Index
+		n.ackWhenDurable(resp)
+		return
+	}
+	// Our log does not reach (or conflicts with) the snapshot: replace it.
+	s := &Snapshot{Index: m.Index, Term: m.LogTerm, Data: m.Snap}
+	n.log = []Entry{{Index: s.Index, Term: s.Term}}
+	n.commit = s.Index
+	n.snap, n.snapToDeliver = s, s
+	if n.durableIdx > s.Index {
+		n.durableIdx = s.Index
+	}
+	n.diskSeq++
+	n.seqIndex = append(n.seqIndex, seqIndex{seq: n.diskSeq, index: s.Index})
+	n.disk.ops <- diskOp{seq: n.diskSeq, install: s}
+	n.snapshotsInstalled++
+	n.cfg.Logf("%s: installing snapshot at index %d (term %d, %d bytes) from %s", n.cfg.ID, s.Index, s.Term, len(s.Data), m.From)
+	resp.Index = s.Index
+	n.ackWhenDurable(resp) // only once the snapshot is on disk
+}
+
+// handleCompact takes a snapshot from the state machine (see Compact).
+func (n *Node) handleCompact(c compactReq) {
+	if (n.snap != nil && c.index <= n.snap.Index) || c.index > n.delivered || c.index > n.lastIndex() {
+		return // stale (e.g. we installed a newer snapshot meanwhile) or not applied yet
+	}
+	s := &Snapshot{Index: c.index, Term: n.term(c.index), Data: c.data}
+	n.snap = s
+	// Drop the log below the snapshot from memory, keeping the last
+	// SnapshotKeep entries for followers that are only a little behind.
+	if cut := c.index - min(c.index, uint64(n.cfg.SnapshotKeep)); cut > n.offset() {
+		off := n.offset()
+		kept := make([]Entry, 0, uint64(len(n.log))-(cut-off))
+		kept = append(kept, Entry{Index: cut, Term: n.term(cut)})
+		n.log = append(kept, n.log[cut-off+1:]...)
+	}
+	n.startSnapshotWrite(s)
+}
+
+// startSnapshotWrite writes a local snapshot file on a background goroutine,
+// so the event loop and the WAL keep going while a large file is written.
+func (n *Node) startSnapshotWrite(s *Snapshot) {
+	if n.snapWriting {
+		n.snapQueued = s // only the newest matters
+		return
+	}
+	n.snapWriting = true
+	n.bg.Add(1)
+	go func() {
+		defer n.bg.Done()
+		start := time.Now()
+		err := n.disk.wal.SaveSnapshot(*s)
+		n.snapSavedC <- snapSaved{snap: s, took: time.Since(start), err: err} // buffered; one writer at a time
+	}()
+}
+
+// onSnapshotSaved runs once a local snapshot file is durable: the WAL can now
+// drop the segments it covers.
+func (n *Node) onSnapshotSaved(s snapSaved) {
+	n.snapWriting = false
+	if n.cfg.OnSnapshot != nil {
+		n.cfg.OnSnapshot(len(s.snap.Data), s.took)
+	}
+	n.diskSeq++
+	n.seqIndex = append(n.seqIndex, seqIndex{seq: n.diskSeq, index: n.lastIndex()})
+	n.disk.ops <- diskOp{seq: n.diskSeq, compactTo: s.snap.Index}
+	if q := n.snapQueued; q != nil {
+		n.snapQueued = nil
+		n.startSnapshotWrite(q)
 	}
 }
 
@@ -833,6 +1031,9 @@ func (n *Node) broadcastAppend() {
 // pipelining window allows.
 func (n *Node) sendAppend(id string) {
 	pr := n.progress[id]
+	if pr.state == snapshotting {
+		return // waiting for the follower to install it (see handleHeartbeatResp)
+	}
 	if pr.state == probe && pr.paused {
 		return
 	}
@@ -840,10 +1041,16 @@ func (n *Node) sendAppend(id string) {
 		return
 	}
 	prev := pr.next - 1
+	if prev < n.offset() {
+		// The follower needs entries we have compacted away.
+		n.sendSnapshot(id, pr)
+		return
+	}
+	off := n.offset()
 	end := min(n.lastIndex(), prev+uint64(n.cfg.MaxEntriesPerMsg))
 	var es []Entry
 	if end > prev {
-		es = n.log[prev+1 : end+1]
+		es = n.log[prev+1-off : end+1-off]
 	}
 	n.tr.Send(Message{Type: MsgApp, From: n.cfg.ID, To: id, Term: n.hs.Term,
 		Index: prev, LogTerm: n.term(prev), Entries: es, Commit: n.commit, Ctx: n.ctx})
@@ -856,6 +1063,18 @@ func (n *Node) sendAppend(id string) {
 			pr.inflight = append(pr.inflight, end)
 		}
 	}
+}
+
+// sendSnapshot sends our newest snapshot to a follower that is too far behind
+// for log entries (InstallSnapshot).
+func (n *Node) sendSnapshot(id string, pr *progress) {
+	s := n.snap
+	n.tr.Send(Message{Type: MsgSnap, From: n.cfg.ID, To: id, Term: n.hs.Term,
+		Index: s.Index, LogTerm: s.Term, Snap: s.Data, Commit: n.commit, Ctx: n.ctx})
+	pr.state, pr.paused, pr.inflight = snapshotting, false, nil
+	pr.snapSent = time.Now()
+	n.snapshotsSent++
+	n.cfg.Logf("%s: sending snapshot at index %d (%d bytes) to %s", n.cfg.ID, s.Index, len(s.Data), id)
 }
 
 func (n *Node) broadcastHeartbeat() {
@@ -884,14 +1103,14 @@ func (n *Node) handleAppendResp(m Message) {
 	n.noteAlive(pr, m.Ctx)
 
 	if m.Reject {
-		if m.Index <= pr.match || (pr.state == probe && m.Index != pr.next-1) {
+		if pr.state == snapshotting || m.Index <= pr.match || (pr.state == probe && m.Index != pr.next-1) {
 			return // answer to an old message; ignore
 		}
 		next := m.Hint
 		if m.HintTerm > 0 {
 			// If we have entries of the follower's conflicting term, resume after
 			// our last one; otherwise skip that whole term.
-			for i := min(m.Index, n.lastIndex()); i > 0; i-- {
+			for i := min(m.Index, n.lastIndex()); i > n.offset(); i-- {
 				if t := n.term(i); t == m.HintTerm {
 					next = i + 1
 					break
@@ -906,6 +1125,11 @@ func (n *Node) handleAppendResp(m Message) {
 		return
 	}
 
+	if pr.state == snapshotting {
+		// The follower installed the snapshot (or already had what it covers).
+		pr.state, pr.paused, pr.inflight = probe, false, nil
+		pr.next = max(pr.match, m.Index) + 1
+	}
 	if m.Index > pr.match {
 		pr.match = m.Index
 		pr.lastProgress = time.Now()
@@ -943,6 +1167,13 @@ func (n *Node) handleHeartbeatResp(m Message) {
 	n.noteAlive(pr, m.Ctx)
 	if pr.match < n.lastIndex() {
 		switch {
+		case pr.state == snapshotting:
+			if time.Since(pr.snapSent) > 2*n.cfg.ElectionTimeout {
+				// No answer: the snapshot was probably dropped. Send it again.
+				pr.state = probe
+				pr.next = pr.match + 1
+				n.sendAppend(m.From)
+			}
 		case pr.state == probe:
 			pr.paused = false
 			n.sendAppend(m.From)

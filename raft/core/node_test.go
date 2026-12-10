@@ -18,8 +18,17 @@ const (
 	testElection  = 200 * time.Millisecond
 )
 
+// testOpts turns on snapshots in the test cluster. The test state machine's
+// state is simply every entry it has applied, so a snapshot is that list.
+type testOpts struct {
+	snapEvery    int   // compact after this many applied entries (0 = never)
+	snapKeep     int   // Config.SnapshotKeep
+	segmentBytes int64 // Config.SegmentBytes
+}
+
 type testCluster struct {
 	t     *testing.T
+	opts  testOpts
 	net   *SimNetwork
 	ids   []string
 	dir   string
@@ -36,8 +45,13 @@ type testCluster struct {
 
 func newCluster(t *testing.T, size int, seed int64) *testCluster {
 	t.Helper()
+	return newClusterOpts(t, size, seed, testOpts{})
+}
+
+func newClusterOpts(t *testing.T, size int, seed int64, opts testOpts) *testCluster {
+	t.Helper()
 	c := &testCluster{
-		t: t, net: NewSimNetwork(seed), dir: t.TempDir(),
+		t: t, opts: opts, net: NewSimNetwork(seed), dir: t.TempDir(),
 		nodes: map[string]*Node{}, logs: map[string][]Entry{},
 		leaders: map[uint64]string{}, stopMon: make(chan struct{}), monDone: make(chan struct{}),
 	}
@@ -57,27 +71,66 @@ func (c *testCluster) start(id string) {
 	n, err := NewNode(Config{
 		ID: id, Peers: c.ids, DataDir: filepath.Join(c.dir, id),
 		HeartbeatInterval: testHeartbeat, ElectionTimeout: testElection,
+		SnapshotKeep: c.opts.snapKeep, SegmentBytes: c.opts.segmentBytes,
 	}, c.net.Transport(id))
 	if err != nil {
 		c.t.Fatal(err)
 	}
 	c.mu.Lock()
 	c.nodes[id] = n
-	c.logs[id] = nil // a restarted node rebuilds its state by replaying from index 1
+	c.logs[id] = nil // a restarted node rebuilds its state from its snapshot and log
 	c.mu.Unlock()
 	go func() {
+		lastSnap := 0
 		for batch := range applied(n) {
 			c.mu.Lock()
 			for _, e := range batch {
+				if e.Type == EntrySnapshot {
+					restored, err := decodeTestState(e.Data)
+					if err != nil || uint64(len(restored)) != e.Index {
+						msg := fmt.Sprintf("%s got a bad snapshot at %d (%d entries, %v)", id, e.Index, len(restored), err)
+						c.violation.CompareAndSwap(nil, &msg)
+					}
+					c.logs[id] = restored
+					lastSnap = len(restored)
+					continue
+				}
 				if want := uint64(len(c.logs[id])) + 1; e.Index != want {
 					msg := fmt.Sprintf("%s applied index %d, expected %d", id, e.Index, want)
 					c.violation.CompareAndSwap(nil, &msg)
 				}
 				c.logs[id] = append(c.logs[id], e)
 			}
+			var snap []byte
+			applied := len(c.logs[id])
+			if c.opts.snapEvery > 0 && applied-lastSnap >= c.opts.snapEvery {
+				snap = encodeTestState(c.logs[id])
+			}
 			c.mu.Unlock()
+			if snap != nil && n.Compact(uint64(applied), snap) == nil {
+				lastSnap = applied
+			}
 		}
 	}()
+}
+
+func encodeTestState(log []Entry) []byte {
+	var e encoder
+	e.uvarint(uint64(len(log)))
+	for _, en := range log {
+		e.entry(en)
+	}
+	return e.b
+}
+
+func decodeTestState(b []byte) ([]Entry, error) {
+	d := decoder{b: b}
+	n := d.uvarint()
+	out := make([]Entry, 0, n)
+	for i := uint64(0); i < n && d.err == nil; i++ {
+		out = append(out, d.entry())
+	}
+	return out, d.err
 }
 
 // applied adapts Applied() into a channel that closes when the node stops.
@@ -541,8 +594,31 @@ func TestChaos(t *testing.T) {
 	}
 }
 
-func runChaos(t *testing.T, seed int64) {
-	c := newCluster(t, 3, seed)
+// The same chaos with aggressive snapshots: nodes compact every 25 entries,
+// keep almost nothing below a snapshot, and use tiny WAL segments, so
+// restarts recover from snapshots and lagging nodes need InstallSnapshot.
+func TestChaosWithSnapshots(t *testing.T) {
+	if testing.Short() {
+		t.Skip("chaos test skipped in -short mode")
+	}
+	for seed := chaosSeedStart; seed < chaosSeedStart+chaosSeeds; seed++ {
+		t.Run(fmt.Sprintf("seed%d", seed), func(t *testing.T) {
+			c := runChaosOpts(t, seed, testOpts{snapEvery: 25, snapKeep: 5, segmentBytes: 4096})
+			var sent, installed uint64
+			for _, id := range c.ids {
+				s := c.node(id).Status()
+				sent += s.SnapshotsSent
+				installed += s.SnapshotsInstalled
+			}
+			t.Logf("seed %d: %d snapshots sent, %d installed", seed, sent, installed)
+		})
+	}
+}
+
+func runChaos(t *testing.T, seed int64) { runChaosOpts(t, seed, testOpts{}) }
+
+func runChaosOpts(t *testing.T, seed int64, opts testOpts) *testCluster {
+	c := newClusterOpts(t, 3, seed, opts)
 	c.net.SetDropRate(0.05)
 	c.net.SetDelay(0, 8*time.Millisecond)
 	c.waitLeader(5 * time.Second)
@@ -617,6 +693,60 @@ func runChaos(t *testing.T, seed int64) {
 	applied, terms := len(c.logs["n1"]), len(c.leaders)
 	c.mu.Unlock()
 	t.Logf("seed %d: %d entries applied, %d terms had a leader", seed, applied, terms)
+	return c
+}
+
+// A follower that misses entries the leader has compacted away catches up
+// through InstallSnapshot, and a later restart recovers from its own snapshot.
+func TestSnapshotCatchUpAndRestart(t *testing.T) {
+	c := newClusterOpts(t, 3, 8, testOpts{snapEvery: 20, snapKeep: 5, segmentBytes: 2048})
+	leader := c.waitLeader(3 * time.Second)
+	var follower string
+	for _, id := range c.ids {
+		if id != leader {
+			follower = id
+			break
+		}
+	}
+	c.stop(follower)
+	var last uint64
+	for i := 0; i < 150; i++ {
+		idx, err := c.commit([]byte(fmt.Sprintf("e%d", i)), 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		last = idx
+	}
+	if s := c.node(c.waitLeader(time.Second)).Status(); s.SnapshotIndex == 0 {
+		t.Fatal("leader never took a snapshot")
+	}
+	c.start(follower)
+	c.waitApplied(last, 5*time.Second, c.ids...)
+	c.checkLogs()
+	if s := c.node(follower).Status(); s.SnapshotsInstalled == 0 {
+		t.Fatalf("%s caught up without installing a snapshot; status %+v", follower, s)
+	}
+	segs, _ := listSegments(filepath.Join(c.dir, c.waitLeader(time.Second)))
+	if len(segs) > 5 {
+		t.Fatalf("leader kept %d WAL segments; compaction is not deleting them", len(segs))
+	}
+
+	// Restart everyone: each node starts from its snapshot plus the log after it.
+	for _, id := range c.ids {
+		c.stop(id)
+	}
+	for _, id := range c.ids {
+		c.start(id)
+		if s := c.node(id).Status(); s.SnapshotIndex == 0 {
+			t.Fatalf("%s restarted without a snapshot", id)
+		}
+	}
+	idx, err := c.commit([]byte("after-restart"), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.waitApplied(idx, 5*time.Second, c.ids...)
+	c.checkLogs()
 }
 
 // Chaos seeds: 3 by default; raise chaosSeeds locally for a longer soak.

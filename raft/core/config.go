@@ -33,6 +33,14 @@ type Config struct {
 	DisablePreVote     bool
 	DisableCheckQuorum bool
 
+	// SegmentBytes is the size at which the WAL moves to a new segment file.
+	// Only whole segments are deleted after a snapshot.
+	SegmentBytes int64
+	// SnapshotKeep is how many log entries the leader keeps in memory below a
+	// new snapshot, so a follower that is only slightly behind gets entries
+	// instead of a whole snapshot.
+	SnapshotKeep int
+
 	// Logf, if set, receives debug logs (role changes, elections).
 	Logf func(format string, args ...any)
 
@@ -44,6 +52,9 @@ type Config struct {
 	// entries once they commit, with the time from append to commit (own fsync
 	// plus replication to a majority). It runs on the event loop; keep it cheap.
 	OnCommit func(d time.Duration)
+	// OnSnapshot, if set, is called after a local snapshot file is durable,
+	// with its size and how long writing it took. It runs on the event loop.
+	OnSnapshot func(bytes int, d time.Duration)
 }
 
 func (c Config) withDefaults() (Config, error) {
@@ -76,6 +87,12 @@ func (c Config) withDefaults() (Config, error) {
 	}
 	if c.MaxInflight == 0 {
 		c.MaxInflight = 64
+	}
+	if c.SegmentBytes == 0 {
+		c.SegmentBytes = DefaultSegmentBytes
+	}
+	if c.SnapshotKeep == 0 {
+		c.SnapshotKeep = 512
 	}
 	if c.Logf == nil {
 		c.Logf = func(string, ...any) {}

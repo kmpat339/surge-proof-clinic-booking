@@ -34,6 +34,10 @@ type Options struct {
 	PoolDoses uint32        // doses in each wave's pool (default 10)
 	Wave      time.Duration // a new wave of slots and a pool opens this often (default 250ms)
 	NoFaults  bool          // run the same workload with no faults (a baseline)
+	// SnapshotEntries > 0 makes every node snapshot that often (with tiny
+	// WAL segments and almost no log kept below a snapshot), so restarted
+	// and lagging nodes recover through snapshots.
+	SnapshotEntries int
 }
 
 // Result is what a run produced.
@@ -43,6 +47,8 @@ type Result struct {
 	Final       booking.Dump
 	Faults      []string // what was injected, in order
 	Outcomes    map[string]int
+	// Snapshots taken by state machines and installed by followers.
+	SnapshotsTaken, SnapshotsInstalled uint64
 }
 
 const clinic = "c1"
@@ -68,7 +74,12 @@ func Run(t testing.TB, o Options) Result {
 	if o.Wave == 0 {
 		o.Wave = 250 * time.Millisecond
 	}
-	lc := localcluster.Start(t, localcluster.Options{})
+	lo := localcluster.Options{}
+	if o.SnapshotEntries > 0 {
+		lo.Replica.SnapshotEntries = o.SnapshotEntries
+		lo.SnapshotKeep, lo.SegmentBytes = 4, 16<<10
+	}
+	lc := localcluster.Start(t, lo)
 	lc.Net.SetDelay(0, 2*time.Millisecond)
 	lc.Leader(5 * time.Second)
 
@@ -172,6 +183,7 @@ func Run(t testing.TB, o Options) Result {
 		t.Fatalf("cluster did not recover: %v", err)
 	}
 	res.Final = lc.Converge(15 * time.Second)
+	res.SnapshotsTaken, _, res.SnapshotsInstalled = lc.SnapshotCounts()
 
 	ops, err := history.ReadFiles(res.HistoryPath)
 	if err != nil {

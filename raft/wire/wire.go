@@ -88,26 +88,32 @@ type OK struct {
 
 // Status is the body of GET /status.
 type Status struct {
-	ID              string `json:"id"`
-	Role            string `json:"role"`
-	Term            uint64 `json:"term"`
-	Leader          string `json:"leader"`
-	LeaderAddr      string `json:"leader_addr,omitempty"`
-	Commit          uint64 `json:"commit"`
-	LastIndex       uint64 `json:"last_index"`
-	Applied         uint64 `json:"applied"`
-	LeaseValid      bool   `json:"lease_valid"`
-	Elections       uint64 `json:"elections"`
-	LeaderChanges   uint64 `json:"leader_changes"`
-	Batches         uint64 `json:"batches"`
-	Commands        uint64 `json:"commands"`
-	FastRejects     uint64 `json:"fast_rejects"`
-	FastReplays     uint64 `json:"fast_replays"`
-	InflightWaits   uint64 `json:"inflight_waits"`
-	LeaseReads      uint64 `json:"lease_reads"`
-	ReadIndexReads  uint64 `json:"read_index_reads"`
-	TransportDrops  uint64 `json:"transport_drops"`
-	StateMachineErr string `json:"state_machine_error,omitempty"`
+	ID             string `json:"id"`
+	Role           string `json:"role"`
+	Term           uint64 `json:"term"`
+	Leader         string `json:"leader"`
+	LeaderAddr     string `json:"leader_addr,omitempty"`
+	Commit         uint64 `json:"commit"`
+	LastIndex      uint64 `json:"last_index"`
+	Applied        uint64 `json:"applied"`
+	LeaseValid     bool   `json:"lease_valid"`
+	Elections      uint64 `json:"elections"`
+	LeaderChanges  uint64 `json:"leader_changes"`
+	Batches        uint64 `json:"batches"`
+	Commands       uint64 `json:"commands"`
+	FastRejects    uint64 `json:"fast_rejects"`
+	FastReplays    uint64 `json:"fast_replays"`
+	InflightWaits  uint64 `json:"inflight_waits"`
+	LeaseReads     uint64 `json:"lease_reads"`
+	ReadIndexReads uint64 `json:"read_index_reads"`
+	TransportDrops uint64 `json:"transport_drops"`
+	// Snapshots: the newest snapshot's index, how many this node sent as
+	// leader and installed as follower, and how many it took itself.
+	SnapshotIndex      uint64 `json:"snapshot_index"`
+	SnapshotsSent      uint64 `json:"snapshots_sent"`
+	SnapshotsInstalled uint64 `json:"snapshots_installed"`
+	SnapshotsTaken     uint64 `json:"snapshots_taken"`
+	StateMachineErr    string `json:"state_machine_error,omitempty"`
 }
 
 // Error codes in ErrorBody.Error.

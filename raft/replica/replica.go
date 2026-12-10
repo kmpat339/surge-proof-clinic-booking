@@ -14,6 +14,8 @@
 //	    waiting when load is light.
 //	  - applier: applies every committed entry to the state machine, on every
 //	    node, and hands each result to the caller that is waiting for it.
+//	    Every SnapshotEntries entries it also encodes the state machine and
+//	    hands it to Raft as a snapshot, so the log before it can be deleted.
 //	  - watcher: if this node stops being leader, fails waiting requests with a
 //	    retryable error. Their entries may or may not commit later; the caller
 //	    retries with the same idempotency key and gets the real outcome.
@@ -71,6 +73,13 @@ type Config struct {
 	// DisableFastPath sends every request through the log. E6 runs with it on
 	// and off to measure how much of the result comes from the fast path.
 	DisableFastPath bool
+	// SnapshotEntries and SnapshotBytes: take a snapshot (and let Raft delete
+	// the log before it) after this many applied log entries or this many
+	// bytes of applied log data, whichever comes first. Encoding pauses the
+	// applier (about 0.1 s for 200k slots), so they should be large. A
+	// negative SnapshotEntries turns snapshots off.
+	SnapshotEntries int
+	SnapshotBytes   int64
 }
 
 func (c Config) withDefaults() Config {
@@ -82,6 +91,12 @@ func (c Config) withDefaults() Config {
 	}
 	if c.Clock == nil {
 		c.Clock = time.Now
+	}
+	if c.SnapshotEntries == 0 {
+		c.SnapshotEntries = 50000
+	}
+	if c.SnapshotBytes == 0 {
+		c.SnapshotBytes = 128 << 20
 	}
 	return c
 }
@@ -112,6 +127,7 @@ type BatchStats struct {
 	Waits             uint64 // times a request waited for a conflicting in-flight hold
 	LeaseReads        uint64 // ListOpen answered under the lease (no network)
 	ReadIndexReads    uint64 // ListOpen that needed a heartbeat round first
+	Snapshots         uint64 // snapshots this node took and handed to Raft
 }
 
 // Replica is one server of the Raft slot store.
@@ -136,7 +152,12 @@ type Replica struct {
 	batches, commands               atomic.Uint64
 	fastRejects, fastReplays, waits atomic.Uint64
 	leaseReads, readIndexReads      atomic.Uint64
+	snapshots                       atomic.Uint64
 	applyErr                        atomic.Pointer[error]
+
+	// applier only: log applied since the last snapshot
+	sinceSnapEntries int
+	sinceSnapBytes   int64
 
 	m *Metrics
 
@@ -157,6 +178,10 @@ type Metrics struct {
 	BatchSize *metrics.Histogram
 	// Outcomes: answers by op and outcome.
 	Outcomes *metrics.CounterVec
+	// Snapshot: time to encode the state machine for a snapshot (the applier
+	// is paused for this long). SnapshotSize: bytes of the last snapshot.
+	Snapshot     *metrics.Histogram
+	SnapshotSize *metrics.Histogram
 
 	collectors []metrics.Collector
 }
@@ -169,8 +194,10 @@ func newMetrics() *Metrics {
 	qv, q := metrics.NewHistogram("raft_store_queue_seconds", "Time a request waited for its batch to be proposed.", metrics.LatencyBuckets)
 	cv, c := metrics.NewHistogram("raft_store_consensus_seconds", "Time from proposing a batch to applying it (replication, fsync, commit, apply).", metrics.LatencyBuckets)
 	bv, b := metrics.NewHistogram("raft_store_batch_commands", "Commands per proposed log entry.", metrics.SizeBuckets)
-	m.Queue, m.Consensus, m.BatchSize = q, c, b
-	m.collectors = []metrics.Collector{m.Request, m.Outcomes, qv, cv, bv}
+	sv, sn := metrics.NewHistogram("raft_store_snapshot_encode_seconds", "Time to encode the state machine for a snapshot (the applier pauses meanwhile).", metrics.LatencyBuckets)
+	zv, sz := metrics.NewHistogram("raft_store_snapshot_bytes", "Size of each snapshot taken.", []float64{1 << 16, 1 << 20, 4 << 20, 16 << 20, 64 << 20, 256 << 20, 1 << 30})
+	m.Queue, m.Consensus, m.BatchSize, m.Snapshot, m.SnapshotSize = q, c, b, sn, sz
+	m.collectors = []metrics.Collector{m.Request, m.Outcomes, qv, cv, bv, sv, zv}
 	return m
 }
 
@@ -244,7 +271,7 @@ func (r *Replica) FSM() *booking.FSM { return r.fsm }
 func (r *Replica) Stats() BatchStats {
 	return BatchStats{Batches: r.batches.Load(), Commands: r.commands.Load(),
 		FastRejects: r.fastRejects.Load(), FastReplays: r.fastReplays.Load(), Waits: r.waits.Load(),
-		LeaseReads: r.leaseReads.Load(), ReadIndexReads: r.readIndexReads.Load()}
+		LeaseReads: r.leaseReads.Load(), ReadIndexReads: r.readIndexReads.Load(), Snapshots: r.snapshots.Load()}
 }
 
 // Stop stops the replica's goroutines (not the node).
@@ -450,6 +477,12 @@ func (r *Replica) applier() {
 			if err != nil {
 				r.applyErr.Store(&err)
 			}
+			if e.Type == core.EntrySnapshot {
+				r.sinceSnapEntries, r.sinceSnapBytes = 0, 0
+			} else {
+				r.sinceSnapEntries++
+				r.sinceSnapBytes += int64(len(e.Data))
+			}
 			r.mu.Lock()
 			for _, o := range outs {
 				r.resolveLocked(o.ReqID, result{res: o.Result})
@@ -462,7 +495,27 @@ func (r *Replica) applier() {
 			}
 			r.mu.Unlock()
 		}
+		r.maybeSnapshot()
 	}
+}
+
+// maybeSnapshot hands Raft a snapshot once enough log has been applied since
+// the last one. It runs on the applier, between entries, so the encoded state
+// is exactly the state after FSM.Applied().
+func (r *Replica) maybeSnapshot() {
+	if r.cfg.SnapshotEntries < 0 ||
+		(r.sinceSnapEntries < r.cfg.SnapshotEntries && r.sinceSnapBytes < r.cfg.SnapshotBytes) {
+		return
+	}
+	start := time.Now()
+	idx, data := r.fsm.Snapshot()
+	r.m.Snapshot.ObserveDuration(time.Since(start))
+	if err := r.node.Compact(idx, data); err != nil {
+		return // busy or stopping; try again after the next entries
+	}
+	r.m.SnapshotSize.Observe(float64(len(data)))
+	r.snapshots.Add(1)
+	r.sinceSnapEntries, r.sinceSnapBytes = 0, 0
 }
 
 // ApplyError returns the first error the state machine reported (nil if none).

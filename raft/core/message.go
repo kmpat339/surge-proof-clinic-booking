@@ -18,11 +18,14 @@ const (
 	MsgVoteResp                         //
 	MsgPreVote                          // "would you vote for me?" without bumping anyone's term
 	MsgPreVoteResp                      //
+	// MsgSnap is InstallSnapshot: leader -> a follower that needs entries the
+	// leader has already compacted away. The follower answers with MsgAppResp.
+	MsgSnap
 )
 
 var msgNames = map[MsgType]string{
 	MsgApp: "App", MsgAppResp: "AppResp", MsgHeartbeat: "Heartbeat", MsgHeartbeatResp: "HeartbeatResp",
-	MsgVote: "Vote", MsgVoteResp: "VoteResp", MsgPreVote: "PreVote", MsgPreVoteResp: "PreVoteResp",
+	MsgVote: "Vote", MsgVoteResp: "VoteResp", MsgPreVote: "PreVote", MsgPreVoteResp: "PreVoteResp", MsgSnap: "Snap",
 }
 
 func (t MsgType) String() string {
@@ -41,6 +44,8 @@ func (t MsgType) String() string {
 //	MsgHeartbeatResp: Ctx
 //	MsgVote/PreVote: Index=lastLogIndex, LogTerm=lastLogTerm
 //	*VoteResp:       Reject=false means granted
+//	MsgSnap:         Index/LogTerm=last entry the snapshot covers, Snap=state machine data,
+//	                 Commit, Ctx; answered by MsgAppResp with Index=Index
 //
 // Ctx is a counter the leader stamps on every message it sends. A follower
 // echoes it back. When a majority has echoed round N, the leader knows it was
@@ -58,6 +63,7 @@ type Message struct {
 	Hint     uint64
 	HintTerm uint64
 	Ctx      uint64
+	Snap     []byte
 }
 
 func (m Message) String() string {
@@ -90,6 +96,7 @@ func encodeMessage(e *encoder, m Message) {
 	for _, en := range m.Entries {
 		e.entry(en)
 	}
+	e.bytes(m.Snap)
 }
 
 func decodeMessage(b []byte) (Message, error) {
@@ -116,6 +123,9 @@ func decodeMessage(b []byte) (Message, error) {
 		for i := range m.Entries {
 			m.Entries[i] = d.entry()
 		}
+	}
+	if snap := d.bytes(); len(snap) > 0 {
+		m.Snap = snap
 	}
 	if d.err != nil {
 		return Message{}, d.err

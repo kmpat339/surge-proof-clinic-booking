@@ -18,8 +18,10 @@ type CoreMetrics struct {
 	Fsync, FsyncOps *metrics.Histogram
 	// Commit: on the leader, time from appending entries to committing them
 	// (its own fsync plus replication to a majority).
-	Commit     *metrics.Histogram
-	collectors []metrics.Collector
+	Commit *metrics.Histogram
+	// SnapshotSave: time to write a snapshot file (in the background).
+	SnapshotSave *metrics.Histogram
+	collectors   []metrics.Collector
 }
 
 // NewCoreMetrics creates the core histograms.
@@ -27,7 +29,8 @@ func NewCoreMetrics() *CoreMetrics {
 	fv, f := metrics.NewHistogram("raft_fsync_seconds", "Duration of each WAL write and fsync.", metrics.LatencyBuckets)
 	ov, o := metrics.NewHistogram("raft_fsync_batch_ops", "Disk operations covered by one fsync (group commit).", metrics.SizeBuckets)
 	cv, c := metrics.NewHistogram("raft_commit_seconds", "Leader: time from appending entries to committing them (fsync + majority replication).", metrics.LatencyBuckets)
-	return &CoreMetrics{Fsync: f, FsyncOps: o, Commit: c, collectors: []metrics.Collector{fv, ov, cv}}
+	sv, sn := metrics.NewHistogram("raft_snapshot_save_seconds", "Time to write a snapshot file to disk (background, not on the request path).", metrics.LatencyBuckets)
+	return &CoreMetrics{Fsync: f, FsyncOps: o, Commit: c, SnapshotSave: sn, collectors: []metrics.Collector{fv, ov, cv, sv}}
 }
 
 // Install sets the core config's timing hooks.
@@ -37,6 +40,7 @@ func (m *CoreMetrics) Install(cfg *core.Config) {
 		m.FsyncOps.Observe(float64(ops))
 	}
 	cfg.OnCommit = func(d time.Duration) { m.Commit.ObserveDuration(d) }
+	cfg.OnSnapshot = func(_ int, d time.Duration) { m.SnapshotSave.ObserveDuration(d) }
 }
 
 // registry builds the /metrics registry for this node.
@@ -63,6 +67,9 @@ func (s *Server) registry() *metrics.Registry {
 		metrics.GaugeFunc("raft_applied_index", "Last index applied to the booking state machine.", func() float64 { return float64(s.rep.FSM().Applied()) }),
 		metrics.CounterFunc("raft_elections_total", "Elections this node started.", func() float64 { return float64(st().Elections) }),
 		metrics.CounterFunc("raft_leader_changes_total", "Times this node saw a new leader.", func() float64 { return float64(st().LeaderChanges) }),
+		metrics.GaugeFunc("raft_snapshot_index", "Last log index covered by this node's newest snapshot.", func() float64 { return float64(st().SnapshotIndex) }),
+		metrics.CounterFunc("raft_snapshots_sent_total", "Leader: snapshots sent to followers that were too far behind.", func() float64 { return float64(st().SnapshotsSent) }),
+		metrics.CounterFunc("raft_snapshots_installed_total", "Follower: snapshots installed from the leader.", func() float64 { return float64(st().SnapshotsInstalled) }),
 		metrics.GaugeVecFunc("raft_follower_lag_entries", "Leader: entries each follower is behind.", "peer", func() map[string]float64 {
 			ss := st()
 			out := map[string]float64{}

@@ -23,9 +23,9 @@ type Transport interface {
 }
 
 const (
-	maxFrameSize   = 64 << 20 // refuse frames bigger than 64 MB (a bug or a stray connection)
-	peerQueueSize  = 4096     // messages waiting to be written to one peer
-	recvQueueSize  = 8192     // messages waiting for the node's event loop
+	maxFrameSize   = 1 << 30 // refuse frames bigger than 1 GB (a bug or a stray connection); snapshots travel as one frame
+	peerQueueSize  = 4096    // messages waiting to be written to one peer
+	recvQueueSize  = 8192    // messages waiting for the node's event loop
 	dialRetryDelay = 100 * time.Millisecond
 )
 

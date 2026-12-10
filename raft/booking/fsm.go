@@ -99,8 +99,13 @@ func NewFSM() *FSM {
 func key(clinic, id string) string { return clinic + "/" + id }
 
 // Apply applies one committed log entry and returns the result of each
-// command in it. It must be called with entries in log order.
+// command in it. It must be called with entries in log order. An
+// EntrySnapshot replaces the whole state (Raft delivers one at startup and
+// when this node installs a snapshot from the leader).
 func (f *FSM) Apply(e core.Entry) ([]Outcome, error) {
+	if e.Type == core.EntrySnapshot {
+		return nil, f.restoreEntry(e)
+	}
 	f.mu.Lock()
 	defer func() {
 		f.applied = e.Index

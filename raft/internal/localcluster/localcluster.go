@@ -23,6 +23,10 @@ import (
 type Options struct {
 	Heartbeat, ElectionTimeout time.Duration
 	Replica                    replica.Config
+	// SnapshotKeep and SegmentBytes go to core.Config (small values make
+	// tests exercise InstallSnapshot and WAL compaction).
+	SnapshotKeep int
+	SegmentBytes int64
 	// Wrap, if set, wraps each node's HTTP handler (e.g. to inject faults).
 	Wrap func(id string, h http.Handler) http.Handler
 }
@@ -38,6 +42,23 @@ type Cluster struct {
 
 	mu    sync.Mutex
 	nodes map[string]*node
+	// snapshot counters of nodes that were killed (their status is gone)
+	killedTaken, killedSent, killedInstalled uint64
+}
+
+// SnapshotCounts adds up, over every node that ever ran, the snapshots taken
+// by the state machine, sent by leaders and installed by followers.
+func (c *Cluster) SnapshotCounts() (taken, sent, installed uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	taken, sent, installed = c.killedTaken, c.killedSent, c.killedInstalled
+	for _, n := range c.nodes {
+		s := n.rep.Node().Status()
+		taken += n.rep.Stats().Snapshots
+		sent += s.SnapshotsSent
+		installed += s.SnapshotsInstalled
+	}
+	return
 }
 
 type node struct {
@@ -85,7 +106,8 @@ func (c *Cluster) Addrs() []string {
 func (c *Cluster) startWith(id string, ln net.Listener) {
 	c.t.Helper()
 	n, err := core.NewNode(core.Config{ID: id, Peers: c.IDs, DataDir: filepath.Join(c.dir, id),
-		HeartbeatInterval: c.opts.Heartbeat, ElectionTimeout: c.opts.ElectionTimeout}, c.Net.Transport(id))
+		HeartbeatInterval: c.opts.Heartbeat, ElectionTimeout: c.opts.ElectionTimeout,
+		SnapshotKeep: c.opts.SnapshotKeep, SegmentBytes: c.opts.SegmentBytes}, c.Net.Transport(id))
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -115,6 +137,12 @@ func (c *Cluster) Kill(id string) {
 	n.srv.Close()
 	n.rep.Node().Stop()
 	n.rep.Stop()
+	s := n.rep.Node().Status()
+	c.mu.Lock()
+	c.killedTaken += n.rep.Stats().Snapshots
+	c.killedSent += s.SnapshotsSent
+	c.killedInstalled += s.SnapshotsInstalled
+	c.mu.Unlock()
 }
 
 // Restart brings a killed node back at the same address; it replays its WAL.

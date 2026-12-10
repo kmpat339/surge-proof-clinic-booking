@@ -217,6 +217,8 @@ func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
 		LeaseValid: st.LeaseValid(time.Now()), Elections: st.Elections, LeaderChanges: st.LeaderChanges,
 		Batches: bs.Batches, Commands: bs.Commands, FastRejects: bs.FastRejects, FastReplays: bs.FastReplays,
 		InflightWaits: bs.Waits, LeaseReads: bs.LeaseReads, ReadIndexReads: bs.ReadIndexReads,
+		SnapshotIndex: st.SnapshotIndex, SnapshotsSent: st.SnapshotsSent, SnapshotsInstalled: st.SnapshotsInstalled,
+		SnapshotsTaken: bs.Snapshots,
 	}
 	if s.Drops != nil {
 		out.TransportDrops = s.Drops()

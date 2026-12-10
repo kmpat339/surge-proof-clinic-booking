@@ -27,9 +27,11 @@ type disk struct {
 
 type diskOp struct {
 	seq       uint64
-	truncFrom uint64 // if > 0, drop entries >= truncFrom first
-	entries   []Entry
 	hs        *HardState
+	install   *Snapshot // follower: write the leader's snapshot, then reset the log to it
+	truncFrom uint64    // if > 0, drop entries >= truncFrom first
+	entries   []Entry
+	compactTo uint64     // a local snapshot at this index is durable: drop older segments
 	sync      chan error // non-nil: caller waits for this op to be durable
 }
 
@@ -88,6 +90,19 @@ func (d *disk) write(batch []diskOp) error {
 				return err
 			}
 		}
+		if op.install != nil {
+			// The snapshot file must be durable before the WAL says the log was
+			// reset to it; recovery refuses a reset to a missing snapshot.
+			if err := d.wal.SaveSnapshot(*op.install); err != nil {
+				return err
+			}
+			if err := d.wal.ResetToSnapshot(*op.install); err != nil {
+				return err
+			}
+			if err := pruneSnapshots(d.wal.dir); err != nil {
+				return err
+			}
+		}
 		if op.truncFrom > 0 {
 			if err := d.wal.Truncate(op.truncFrom); err != nil {
 				return err
@@ -95,6 +110,11 @@ func (d *disk) write(batch []diskOp) error {
 		}
 		if len(op.entries) > 0 {
 			if err := d.wal.Append(op.entries); err != nil {
+				return err
+			}
+		}
+		if op.compactTo > 0 {
+			if err := d.wal.Compact(op.compactTo); err != nil {
 				return err
 			}
 		}

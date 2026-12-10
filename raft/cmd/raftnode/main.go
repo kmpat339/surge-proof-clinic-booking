@@ -58,6 +58,9 @@ func run(log *slog.Logger) error {
 		preVote    = flag.Bool("prevote", envBool("PREVOTE", true), "Pre-Vote elections [PREVOTE]")
 		quorum     = flag.Bool("check-quorum", envBool("CHECK_QUORUM", true), "CheckQuorum and leader leases [CHECK_QUORUM]")
 		admin      = flag.Bool("admin", envBool("ADMIN_ENDPOINTS", false), "enable /admin fault-injection endpoints; experiments only [ADMIN_ENDPOINTS]")
+		snapEvery  = flag.Int("snapshot-entries", envInt("SNAPSHOT_ENTRIES", 0), "snapshot after this many log entries (0 = default 50000, -1 = never) [SNAPSHOT_ENTRIES]")
+		snapMB     = flag.Int("snapshot-mb", envInt("SNAPSHOT_MB", 0), "snapshot after this many MB of log (0 = default 128) [SNAPSHOT_MB]")
+		segmentMB  = flag.Int("wal-segment-mb", envInt("WAL_SEGMENT_MB", 0), "WAL segment file size in MB (0 = default 64) [WAL_SEGMENT_MB]")
 	)
 	flag.Parse()
 
@@ -91,7 +94,8 @@ func run(log *slog.Logger) error {
 		ID: *id, Peers: wire.PeerIDs(rp), DataDir: *dataDir, Fsync: *fsync,
 		HeartbeatInterval: *heartbeat, ElectionTimeout: *election,
 		DisablePreVote: !*preVote, DisableCheckQuorum: !*quorum,
-		Logf: func(format string, args ...any) { log.Info(fmt.Sprintf(format, args...), "event", "raft") },
+		SegmentBytes: int64(*segmentMB) << 20,
+		Logf:         func(format string, args ...any) { log.Info(fmt.Sprintf(format, args...), "event", "raft") },
 	}
 	coreMetrics := server.NewCoreMetrics()
 	coreMetrics.Install(&ncfg)
@@ -101,6 +105,7 @@ func run(log *slog.Logger) error {
 	}
 	rep := replica.New(node, booking.NewFSM(), replica.Config{
 		MaxBatch: *maxBatch, MaxInflightBatches: *inflight, DisableFastPath: !*fastPath,
+		SnapshotEntries: *snapEvery, SnapshotBytes: int64(*snapMB) << 20,
 	})
 
 	srv := server.New(rep, ap)
