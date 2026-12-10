@@ -10,6 +10,12 @@
 //	loadgen run  -target api -api http://<alb-address> -workload spread -run-id r1 ...   (store seeded first)
 //	loadgen run  -target memory -workload spread -stage 5s                                (smoke test, seeds itself)
 //
+// Failures (R1-R3) during a run, against nodes started with raftnode -admin:
+//
+//	loadgen run -target raft -nodes ... -workload concentrated -seed-first -workers 64 -stage 90s -warmup 0s \
+//	            -fault kill-leader@30s -timeseries r1-timeline.csv
+//	            (kill-follower@30s for R2; isolate-leader@30s -fault heal@50s for R3)
+//
 // The dataset (clinic and slot IDs) follows from -workload, -run-id, -clinics
 // and -slots, so "seed" and "run" agree without talking to each other. Use a
 // new -run-id for every run so runs never share slots.
@@ -68,7 +74,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		csvPath   = fs.String("csv", "", "run: write per-stage results as CSV")
 		jsonPath  = fs.String("json", "", "run: write the full report as JSON")
 		seed      = fs.Int64("seed", 1, "random seed for the workload")
+		tsPath    = fs.String("timeseries", "", "run: write the run second by second as CSV (for failure charts)")
+		faults    faultList
 	)
+	fs.Var(&faults, "fault", "inject a fault during the run: kill-leader@30s, kill-follower@30s, isolate-leader@30s, heal@45s (repeatable; needs -nodes and raftnode -admin)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
@@ -153,6 +162,23 @@ func run(args []string, stdout, stderr io.Writer) int {
 	} else if cfg.Workers, err = ints(*workers); err != nil {
 		return fail("-workers: %v", err)
 	}
+	if len(faults) > 0 {
+		if *nodes == "" {
+			return fail("-fault needs -nodes (the Raft nodes' API addresses)")
+		}
+		inj, err := loadgen.NewRaftInjector(client.ParseNodes(*nodes))
+		if err != nil {
+			return fail("%v", err)
+		}
+		cfg.Faults, cfg.Injector = faults, inj
+		cfg.OnFault = func(ev loadgen.FaultEvent) {
+			if ev.Err != "" {
+				fmt.Fprintf(stdout, ">>> %.1fs %s FAILED: %s\n", ev.At, ev.Kind, ev.Err)
+			} else {
+				fmt.Fprintf(stdout, ">>> %.1fs %s %s (term %d)\n", ev.At, ev.Kind, ev.Node, ev.Term)
+			}
+		}
+	}
 	if *histPath != "" {
 		hw, err := history.Create(*histPath)
 		if err != nil {
@@ -182,6 +208,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if rep.StopReason != "" {
 		fmt.Fprintf(stdout, "stopped: %s\n", rep.StopReason)
 	}
+	rep.PrintFaults(stdout)
 	for _, w := range rep.Warnings() {
 		fmt.Fprintf(stdout, "WARNING: %s\n", w)
 	}
@@ -194,6 +221,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return fail("csv: %v", err)
 		}
 	}
+	if *tsPath != "" {
+		if err := writeFile(*tsPath, rep.WriteTimeSeriesCSV); err != nil {
+			return fail("timeseries: %v", err)
+		}
+	}
 	if *jsonPath != "" {
 		if err := writeFile(*jsonPath, func(w io.Writer) error {
 			enc := json.NewEncoder(w)
@@ -204,6 +236,20 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	return 0
+}
+
+// faultList collects repeated -fault flags.
+type faultList []loadgen.Fault
+
+func (f *faultList) String() string { return fmt.Sprint(*f) }
+
+func (f *faultList) Set(v string) error {
+	ft, err := loadgen.ParseFault(v)
+	if err != nil {
+		return err
+	}
+	*f = append(*f, ft)
+	return nil
 }
 
 func ints(s string) ([]int, error) {

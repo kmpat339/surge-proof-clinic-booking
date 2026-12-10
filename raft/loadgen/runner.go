@@ -46,6 +46,13 @@ type Config struct {
 	History *history.Writer
 	// Progress, if set, is called after each stage.
 	Progress func(StageReport)
+
+	// Faults to inject during the run (times are from the run's start), and
+	// the injector that performs them and watches the leader.
+	Faults   []Fault
+	Injector Injector
+	// OnFault, if set, is called after each fault is injected.
+	OnFault func(FaultEvent)
 }
 
 func (c *Config) defaults() {
@@ -123,27 +130,160 @@ func Run(ctx context.Context, cfg Config, st slotstore.Store) (Report, error) {
 	if (len(cfg.Workers) == 0) == (len(cfg.Rates) == 0) {
 		return Report{}, errors.New("loadgen: set exactly one of Workers or Rates")
 	}
-	r := &runner{cfg: cfg, st: st}
-	if len(cfg.Workers) > 0 {
-		return r.closedLoop(ctx)
+	r := &runner{cfg: cfg, st: st, t0: history.Now(), buckets: map[int]*bucket{}}
+	done := make(chan struct{})
+	var bg sync.WaitGroup
+	if cfg.Injector != nil {
+		bg.Add(2)
+		go func() { defer bg.Done(); r.injectFaults(ctx, done) }()
+		go func() { defer bg.Done(); r.watchLeader(ctx, done) }()
 	}
-	return r.openLoop(ctx)
+	var rep Report
+	var err error
+	if len(cfg.Workers) > 0 {
+		rep, err = r.closedLoop(ctx)
+	} else {
+		rep, err = r.openLoop(ctx)
+	}
+	close(done)
+	bg.Wait()
+	rep.TimeSeries = r.series()
+	r.mu.Lock()
+	events, leaders := append([]FaultEvent(nil), r.events...), append([]LeaderChange(nil), r.leaders...)
+	r.mu.Unlock()
+	rep.Leaders = leaders
+	rep.Faults = r.analyzeFaults(r.t0, events, rep.TimeSeries)
+	return rep, err
+}
+
+// injectFaults fires each fault at its time.
+func (r *runner) injectFaults(ctx context.Context, done chan struct{}) {
+	faults := append([]Fault(nil), r.cfg.Faults...)
+	sort.Slice(faults, func(i, j int) bool { return faults[i].At < faults[j].At })
+	for _, f := range faults {
+		wait := time.Duration(r.t0 + int64(f.At) - history.Now())
+		select {
+		case <-time.After(wait):
+		case <-done:
+			return
+		case <-ctx.Done():
+			return
+		}
+		at := float64(history.Now()-r.t0) / 1e9
+		ev := r.cfg.Injector.Inject(ctx, f.Kind)
+		ev.At = at
+		r.mu.Lock()
+		r.events = append(r.events, ev)
+		r.mu.Unlock()
+		if r.cfg.OnFault != nil {
+			r.cfg.OnFault(ev)
+		}
+	}
+}
+
+// watchLeader records every leader change it sees (polled every 250 ms).
+func (r *runner) watchLeader(ctx context.Context, done chan struct{}) {
+	last, lastTerm := "?", uint64(0)
+	for {
+		c, cancel := context.WithTimeout(ctx, time.Second)
+		id, term := r.cfg.Injector.Leader(c)
+		cancel()
+		if id != last || term != lastTerm {
+			r.mu.Lock()
+			r.leaders = append(r.leaders, LeaderChange{At: float64(history.Now()-r.t0) / 1e9, Leader: id, Term: term})
+			r.mu.Unlock()
+			last, lastTerm = id, term
+		}
+		select {
+		case <-time.After(250 * time.Millisecond):
+		case <-done:
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 type runner struct {
 	cfg Config
 	st  slotstore.Store
+	t0  int64 // history.Now() at the start of the run
 
-	mu      sync.Mutex
-	samples []sample
-	clients atomic.Int64
+	mu       sync.Mutex
+	samples  []sample
+	buckets  map[int]*bucket // second since t0 -> what finished in it
+	writesOK []writeDone     // successful holds/confirms/releases (for failover gaps)
+	events   []FaultEvent
+	leaders  []LeaderChange
 }
+
+type bucket struct {
+	requests, ok, failed, writesOK int
+	lat                            []time.Duration
+}
+
+type writeDone struct{ start, end int64 }
 
 func (r *runner) record(s sample) {
 	r.mu.Lock()
 	r.samples = append(r.samples, s)
+	sec := int((s.end - r.t0) / 1e9)
+	b := r.buckets[sec]
+	if b == nil {
+		b = &bucket{}
+		r.buckets[sec] = b
+	}
+	b.requests++
+	switch s.outcome {
+	case OutUnknown, OutError, OutOverload:
+		b.failed++
+	default:
+		b.ok++
+		b.lat = append(b.lat, time.Duration(s.end-s.start))
+	}
+	if s.outcome == OutOK && s.op != OpBrowse {
+		b.writesOK++
+		r.writesOK = append(r.writesOK, writeDone{start: s.start, end: s.end})
+	}
 	r.mu.Unlock()
 }
+
+// Second is one second of the run's timeline.
+type Second struct {
+	T                                    int // seconds since the run started
+	Requests, Answered, Failed, WritesOK int
+	P50ms, P95ms, P99ms                  float64
+	Leader                               string // leader at the end of this second ("" = none)
+}
+
+// series turns the buckets into a gap-free timeline.
+func (r *runner) series() []Second {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	last := -1
+	for sec := range r.buckets {
+		last = max(last, sec)
+	}
+	out := make([]Second, 0, last+1)
+	li := 0
+	leader := ""
+	for sec := 0; sec <= last; sec++ {
+		for li < len(r.leaders) && r.leaders[li].At < float64(sec+1) {
+			leader = r.leaders[li].Leader
+			li++
+		}
+		s := Second{T: sec, Leader: leader}
+		if b := r.buckets[sec]; b != nil {
+			lat := latencyStats(b.lat)
+			s.Requests, s.Answered, s.Failed, s.WritesOK = b.requests, b.ok, b.failed, b.writesOK
+			s.P50ms, s.P95ms, s.P99ms = ms(lat.P50), ms(lat.P95), ms(lat.P99)
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func ms(d time.Duration) float64 { return float64(d) / 1e6 }
 
 // drain returns and clears the samples collected so far.
 func (r *runner) drain() []sample {

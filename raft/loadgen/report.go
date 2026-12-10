@@ -69,6 +69,63 @@ type Report struct {
 	// MaxSustainable is the best stage that stayed within the SLO
 	// (P95 and error rate): the "max sustainable throughput" of E1/E6.
 	MaxSustainable *StageReport `json:",omitempty"`
+
+	// Faults injected and how the system recovered from each.
+	Faults []FaultReport `json:",omitempty"`
+	// Leaders is every leader change seen during the run.
+	Leaders []LeaderChange `json:",omitempty"`
+	// TimeSeries is the run second by second (for failure charts).
+	TimeSeries []Second `json:",omitempty"`
+}
+
+// PrintFaults writes one line per fault with its recovery numbers.
+func (r Report) PrintFaults(w io.Writer) {
+	if len(r.Faults) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "%-15s %7s %-5s %9s %14s %14s %15s %8s\n", "fault", "at", "node", "pre w/s",
+		"longest gap", "writes resumed", "back to 95%", "failed")
+	sec := func(v float64) string {
+		if v < 0 {
+			return "never"
+		}
+		return fmt.Sprintf("%.2fs", v)
+	}
+	for _, f := range r.Faults {
+		node := f.Event.Node
+		if f.Event.Err != "" {
+			node = "ERR"
+		}
+		fmt.Fprintf(w, "%-15s %6.1fs %-5s %9.0f %14s %14s %15s %8d\n", f.Event.Kind, f.Event.At, node,
+			f.PreWritesPerSec, sec(f.LongestWriteGap), sec(f.WritesResumed), sec(f.RecoveredTo95), f.FailedDuringRecovery)
+		if f.Event.Err != "" {
+			fmt.Fprintf(w, "    error: %s\n", f.Event.Err)
+		}
+	}
+	for _, l := range r.Leaders {
+		who := l.Leader
+		if who == "" {
+			who = "(none)"
+		}
+		fmt.Fprintf(w, "  %6.2fs leader %s (term %d)\n", l.At, who, l.Term)
+	}
+}
+
+// WriteTimeSeriesCSV writes the run second by second.
+func (r Report) WriteTimeSeriesCSV(w io.Writer) error {
+	cw := csv.NewWriter(w)
+	cw.Write([]string{"t_s", "requests", "answered", "failed", "writes_ok", "p50_ms", "p95_ms", "p99_ms", "leader", "event"})
+	events := map[int]string{}
+	for _, f := range r.Faults {
+		events[int(f.Event.At)] += f.Event.Kind + " " + f.Event.Node + ";"
+	}
+	f := func(v float64) string { return strconv.FormatFloat(v, 'f', 3, 64) }
+	for _, s := range r.TimeSeries {
+		cw.Write([]string{strconv.Itoa(s.T), strconv.Itoa(s.Requests), strconv.Itoa(s.Answered), strconv.Itoa(s.Failed),
+			strconv.Itoa(s.WritesOK), f(s.P50ms), f(s.P95ms), f(s.P99ms), s.Leader, events[s.T]})
+	}
+	cw.Flush()
+	return cw.Error()
 }
 
 func (r *Report) finish() {

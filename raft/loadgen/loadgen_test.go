@@ -202,3 +202,106 @@ func readAll(r *http.Request) string {
 	b.ReadFrom(r.Body)
 	return b.String()
 }
+
+func TestParseFault(t *testing.T) {
+	f, err := ParseFault("kill-leader@30s")
+	if err != nil || f.Kind != KillLeader || f.At != 30*time.Second {
+		t.Fatalf("%+v %v", f, err)
+	}
+	for _, bad := range []string{"kill-leader", "explode@3s", "heal@soon"} {
+		if _, err := ParseFault(bad); err == nil {
+			t.Fatalf("ParseFault(%q) should fail", bad)
+		}
+	}
+}
+
+// R1 in miniature: crash the leader mid-run. The report must name the node,
+// show a new leader in a higher term, measure a real failover pause, and the
+// history must still pass the correctness check.
+func TestKillLeaderMidRun(t *testing.T) {
+	lc := localcluster.Start(t, localcluster.Options{})
+	old := lc.Leader(3 * time.Second)
+	tgt, _ := NewRaftTarget(lc.Addrs())
+	inj, _ := NewRaftInjector(lc.Addrs())
+	ds := Dataset{RunID: "f1", Workload: Concentrated, Clinics: 1, SlotsPerClinic: 20000}
+	ctx := context.Background()
+	if err := tgt.Seed(ctx, ds); err != nil {
+		t.Fatal(err)
+	}
+	histPath := filepath.Join(t.TempDir(), "h.jsonl")
+	hw, _ := history.Create(histPath)
+	rep, err := Run(ctx, Config{Data: ds, Mix: DefaultMix(Concentrated), Workers: []int{16}, Stage: 4 * time.Second,
+		Faults: []Fault{{At: 1500 * time.Millisecond, Kind: KillLeader}}, Injector: inj, History: hw}, tgt)
+	hw.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Faults) != 1 {
+		t.Fatalf("faults: %+v", rep.Faults)
+	}
+	f := rep.Faults[0]
+	if f.Event.Err != "" || f.Event.Node != old {
+		t.Fatalf("fault event %+v, leader was %s", f.Event, old)
+	}
+	if f.LongestWriteGap < 0.05 || f.LongestWriteGap > 3 || f.WritesResumed < 0 || f.PreWritesPerSec <= 0 {
+		t.Fatalf("recovery numbers: %+v", f)
+	}
+	var newLeader LeaderChange
+	for _, l := range rep.Leaders {
+		if l.Leader != "" && l.Leader != old {
+			newLeader = l
+		}
+	}
+	if newLeader.Leader == "" || newLeader.Term <= f.Event.Term {
+		t.Fatalf("no new leader in a higher term: %+v", rep.Leaders)
+	}
+	if len(rep.TimeSeries) < 3 {
+		t.Fatalf("time series has %d seconds", len(rep.TimeSeries))
+	}
+	var buf bytes.Buffer
+	if err := rep.WriteTimeSeriesCSV(&buf); err != nil || !strings.Contains(buf.String(), "kill-leader "+old) {
+		t.Fatalf("time series CSV missing the event: %v\n%s", err, buf.String())
+	}
+	lc.Restart(old)
+	ops, _ := history.ReadFiles(histPath)
+	d := lc.Converge(5 * time.Second)
+	var cr check.Report
+	check.State(&cr, d)
+	check.History(&cr, d, ops)
+	check.Finish(&cr)
+	if !cr.Pass {
+		t.Fatalf("history check after leader crash: %+v", cr)
+	}
+	buf.Reset()
+	rep.PrintFaults(&buf)
+	t.Logf("\n%s", buf.String())
+}
+
+// R3 in miniature: isolate the leader, then heal. The isolated leader steps
+// down, a new one takes over, and healing does not disrupt it.
+func TestIsolateLeaderThenHeal(t *testing.T) {
+	lc := localcluster.Start(t, localcluster.Options{})
+	old := lc.Leader(3 * time.Second)
+	tgt, _ := NewRaftTarget(lc.Addrs())
+	inj, _ := NewRaftInjector(lc.Addrs())
+	ds := Dataset{RunID: "f3", Workload: Concentrated, Clinics: 1, SlotsPerClinic: 20000}
+	if err := tgt.Seed(context.Background(), ds); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Run(context.Background(), Config{Data: ds, Mix: DefaultMix(Concentrated), Workers: []int{16},
+		Stage: 4 * time.Second, Injector: inj,
+		Faults: []Fault{{At: time.Second, Kind: IsolateLeader}, {At: 2500 * time.Millisecond, Kind: Heal}}}, tgt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Faults) != 2 || rep.Faults[0].Event.Node != old || rep.Faults[1].Event.Err != "" {
+		t.Fatalf("faults: %+v", rep.Faults)
+	}
+	final := rep.Leaders[len(rep.Leaders)-1]
+	if final.Leader == old || final.Leader == "" {
+		t.Fatalf("leader after isolate+heal: %+v (isolated %s)", rep.Leaders, old)
+	}
+	if rep.Faults[1].LongestWriteGap > 0.5 {
+		t.Fatalf("healing disrupted writes for %.2fs", rep.Faults[1].LongestWriteGap)
+	}
+}
