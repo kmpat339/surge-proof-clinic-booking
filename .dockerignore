@@ -1,0 +1,8 @@
+# Only go.mod, go.sum and src/ go into the image; keep the build context small.
+.git
+.clinic
+infra
+experiments
+docs
+results
+*.md
