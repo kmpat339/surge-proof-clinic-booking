@@ -21,15 +21,10 @@ type server struct {
 	store slotstore.Store
 }
 
-// holdRequest is the JSON body of POST /holds.
-type holdRequest struct {
-	ClinicID  string `json:"clinic_id" binding:"required"`
-	SlotID    string `json:"slot_id" binding:"required"`
-	PatientID string `json:"patient_id" binding:"required"`
-}
-
-// holdJSON is a hold receipt as JSON: returned by POST /holds and sent back
-// by the client to confirm or release.
+// holdJSON is the one JSON shape for holds: the body of POST /holds, the
+// receipt it returns, and the body of confirm/release. expires_at is only
+// filled in on the receipt (for the client to show). The server ignores it on
+// input, because the store checks the real expiry itself.
 type holdJSON struct {
 	ClinicID  string    `json:"clinic_id" binding:"required"`
 	SlotID    string    `json:"slot_id" binding:"required"`
@@ -106,7 +101,7 @@ func (s *server) listOpen(c *gin.Context) {
 // Idempotency-Key header (a new random ID per click, reused only on retries).
 // Output: 201 with the hold receipt, 400 bad input, 404 no such slot, 409 slot taken.
 func (s *server) hold(c *gin.Context) {
-	var req holdRequest
+	var req holdJSON
 	if err := c.ShouldBindJSON(&req); err != nil { // parse JSON + check the required fields
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return

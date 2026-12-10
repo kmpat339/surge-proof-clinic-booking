@@ -103,21 +103,58 @@ func TestExpiredHoldIsAvailable(t *testing.T) {
 	}
 }
 
-// Retrying Hold with the same key returns the same receipt; a new key is rejected.
+// Retrying Hold with the same key gets the slot again; other patients are rejected,
+// even if they send the same key.
 func TestHoldIdempotencyKey(t *testing.T) {
 	st := New(oneSlot)
 	ctx := context.Background()
+	slot := oneSlot[0].SlotID
 
-	first, err := st.Hold(ctx, "clinic-1", oneSlot[0].SlotID, "patient-1", "key-A")
-	if err != nil {
+	if _, err := st.Hold(ctx, "clinic-1", slot, "patient-1", "key-A"); err != nil {
 		t.Fatal(err)
 	}
-	retry, err := st.Hold(ctx, "clinic-1", oneSlot[0].SlotID, "patient-1", "key-A")
-	if err != nil || retry != first {
-		t.Fatalf("retry: expected same receipt %+v, got %+v, %v", first, retry, err)
+	retry, err := st.Hold(ctx, "clinic-1", slot, "patient-1", "key-A")
+	if err != nil || retry.PatientID != "patient-1" || retry.SlotID != slot {
+		t.Fatalf("retry: expected patient-1's hold back, got %+v, %v", retry, err)
 	}
-	if _, err := st.Hold(ctx, "clinic-1", oneSlot[0].SlotID, "patient-2", "key-B"); !errors.Is(err, slotstore.ErrSlotTaken) {
+	if _, err := st.Hold(ctx, "clinic-1", slot, "patient-2", "key-B"); !errors.Is(err, slotstore.ErrSlotTaken) {
 		t.Fatalf("expected ErrSlotTaken for a different patient, got %v", err)
+	}
+	if _, err := st.Hold(ctx, "clinic-1", slot, "patient-2", "key-A"); !errors.Is(err, slotstore.ErrSlotTaken) {
+		t.Fatalf("expected ErrSlotTaken for another patient reusing key-A, got %v", err)
+	}
+}
+
+// A key only counts for the slot it was used on: reusing it on another slot is a
+// normal new hold, not a replay of the first one.
+func TestKeyReusedOnOtherSlot(t *testing.T) {
+	second := oneSlot[0]
+	second.SlotID = "2026-12-01T10:45"
+	st := New([]slotstore.Slot{oneSlot[0], second})
+	ctx := context.Background()
+
+	st.Hold(ctx, "clinic-1", oneSlot[0].SlotID, "patient-1", "key-A")
+	h, err := st.Hold(ctx, "clinic-1", second.SlotID, "patient-1", "key-A")
+	if err != nil || h.SlotID != second.SlotID {
+		t.Fatalf("expected a real hold on the second slot, got %+v, %v", h, err)
+	}
+	if open, _ := st.ListOpen(ctx, "clinic-1", "covid-vaccine"); len(open) != 0 {
+		t.Fatalf("both slots should be held, got %+v", open)
+	}
+}
+
+// A retry that arrives after the patient released (and someone else took the
+// slot) must not be told it still has the slot.
+func TestRetryAfterSlotTakenByOther(t *testing.T) {
+	st := New(oneSlot)
+	ctx := context.Background()
+	slot := oneSlot[0].SlotID
+
+	h, _ := st.Hold(ctx, "clinic-1", slot, "patient-1", "key-A")
+	st.Release(ctx, h)
+	st.Hold(ctx, "clinic-1", slot, "patient-2", "key-B")
+	if _, err := st.Hold(ctx, "clinic-1", slot, "patient-1", "key-A"); !errors.Is(err, slotstore.ErrSlotTaken) {
+		t.Fatalf("late retry: expected ErrSlotTaken, got %v", err)
 	}
 }
 

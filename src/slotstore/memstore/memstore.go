@@ -23,8 +23,7 @@ type table struct {
 // newTable copies the given slots into a fresh table.
 func newTable(slots []slotstore.Slot) *table {
 	t := &table{slots: make(map[string]*slotstore.Slot, len(slots))}
-	for _, sl := range slots {
-		sl := sl // copy so each map entry gets its own slot
+	for _, sl := range slots { // each loop round gets its own sl, so &sl is a fresh slot
 		t.slots[key(sl.ClinicID, sl.SlotID)] = &sl
 	}
 	return t
@@ -81,8 +80,8 @@ func (n *Naive) Hold(ctx context.Context, clinicID, slotID, patientID, idempoten
 // critical section, the in-memory stand-in for DynamoDB's conditional write
 // ("set held only if still open").
 type Store struct {
-	*table                           // embedded so the two versions share the same slot table
-	idem   map[string]slotstore.Hold // idempotency key -> the receipt its first Hold returned
+	*table                     // embedded so the two versions share the same slot table
+	holdKeys map[string]string // "clinic/slot" -> idempotency key of its current hold (DynamoDB's hold_key column)
 }
 
 // compile-time check: the build fails if Store stops matching the slotstore.Store interface
@@ -91,7 +90,7 @@ var _ slotstore.Store = (*Store)(nil)
 // New builds an in-memory store over the given slots.
 // Input: slots to seed. Output: the store.
 func New(slots []slotstore.Slot) *Store {
-	return &Store{table: newTable(slots), idem: make(map[string]slotstore.Hold)}
+	return &Store{table: newTable(slots), holdKeys: make(map[string]string)}
 }
 
 // available reports whether a slot can be held right now: it is open, or its
@@ -101,41 +100,40 @@ func available(s *slotstore.Slot, now time.Time) bool {
 		(s.Status == slotstore.StatusHeld && now.After(s.HoldUntil))
 }
 
-// Hold reserves a slot for HoldDuration if it is open or its old hold expired.
+// Hold reserves a slot for HoldDuration. Same rule as the DynamoDB store:
+// the slot must be open, or its old hold expired, or it is still held by this
+// same patient with this same idempotency key (a retry of the same request).
 // Input: clinic, slot, patient, idempotency key (empty = no retry protection).
-// Output: a Hold receipt, or ErrNotFound / ErrSlotTaken. A retry with a key
-// that already succeeded gets the first receipt back instead of holding again.
+// Output: a Hold receipt, or ErrNotFound / ErrSlotTaken. A retry re-claims the
+// slot, so it gets a receipt with a fresh 5-minute expiry.
 func (m *Store) Hold(ctx context.Context, clinicID, slotID, patientID, idempotencyKey string) (slotstore.Hold, error) {
 	now := time.Now()
+	k := key(clinicID, slotID)
 
 	// one lock around both the check and the claim, so no one can sneak in between
 	m.mu.Lock()
 	defer m.mu.Unlock() // unlock on every return path below
 
-	// seen this key before = a retry, so hand back the same receipt
-	if h, seen := m.idem[idempotencyKey]; seen && idempotencyKey != "" {
-		return h, nil
-	}
-
-	s, ok := m.slots[key(clinicID, slotID)]
+	s, ok := m.slots[k]
 	if !ok {
 		return slotstore.Hold{}, slotstore.ErrNotFound
 	}
-	if !available(s, now) {
+
+	// a retry: this slot is still held by the same patient under the same key
+	retry := idempotencyKey != "" && s.Status == slotstore.StatusHeld &&
+		s.HeldBy == patientID && m.holdKeys[k] == idempotencyKey
+	if !available(s, now) && !retry {
 		return slotstore.Hold{}, slotstore.ErrSlotTaken // someone else holds or booked it
 	}
 
-	// still holding the lock: claim the slot for this patient
+	// still holding the lock: claim the slot and remember which request holds it
 	until := now.Add(slotstore.HoldDuration)
 	s.Status = slotstore.StatusHeld
 	s.HeldBy = patientID
 	s.HoldUntil = until
+	m.holdKeys[k] = idempotencyKey
 
-	h := slotstore.Hold{ClinicID: clinicID, SlotID: slotID, PatientID: patientID, ExpiresAt: until}
-	if idempotencyKey != "" {
-		m.idem[idempotencyKey] = h // remember the result so a retry gets it back
-	}
-	return h, nil
+	return slotstore.Hold{ClinicID: clinicID, SlotID: slotID, PatientID: patientID, ExpiresAt: until}, nil
 }
 
 // ListOpen returns the slots of one type at a clinic that can be held now.
@@ -201,7 +199,8 @@ func (m *Store) Release(ctx context.Context, h slotstore.Hold) error {
 		return slotstore.ErrHoldExpired
 	}
 
-	// back to open, with no owner and no expiry
+	// back to open, with no owner, no expiry, and no hold key
 	s.Status, s.HeldBy, s.HoldUntil = slotstore.StatusOpen, "", time.Time{}
+	delete(m.holdKeys, key(h.ClinicID, h.SlotID))
 	return nil
 }
