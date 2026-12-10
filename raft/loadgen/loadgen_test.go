@@ -1,0 +1,204 @@
+package loadgen
+
+import (
+	"bytes"
+	"context"
+	"encoding/csv"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/check"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/history"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/internal/localcluster"
+	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore"
+)
+
+func TestMixParsing(t *testing.T) {
+	m, err := ParseMix("browse=70,hold=15,confirm=10,release=5")
+	if err != nil || m != (Mix{70, 15, 10, 5}) {
+		t.Fatalf("%+v %v", m, err)
+	}
+	for _, bad := range []string{"", "hold=x", "fly=3", "hold=-1"} {
+		if _, err := ParseMix(bad); err == nil {
+			t.Fatalf("ParseMix(%q) should fail", bad)
+		}
+	}
+}
+
+func TestDatasetIsDeterministic(t *testing.T) {
+	a, _ := DefaultDataset(Spread, "r1")
+	b, _ := DefaultDataset(Spread, "r1")
+	if a.Size() != 10000 || a.Slots()[1234] != b.Slots()[1234] {
+		t.Fatal("same run id must give the same slots")
+	}
+	c, _ := DefaultDataset(Concentrated, "r1")
+	if c.Clinics != 1 {
+		t.Fatalf("concentrated must be one clinic (one DynamoDB partition key), got %d", c.Clinics)
+	}
+}
+
+// Closed-loop step load against a real (in-process) Raft cluster: stages run,
+// numbers are filled in, the CSV parses, and the recorded history passes the
+// correctness check.
+func TestClosedLoopAgainstRaft(t *testing.T) {
+	lc := localcluster.Start(t, localcluster.Options{})
+	lc.Leader(3 * time.Second)
+	tgt, err := NewRaftTarget(lc.Addrs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ds := Dataset{RunID: "t1", Workload: Concentrated, Clinics: 1, SlotsPerClinic: 3000}
+	ctx := context.Background()
+	if err := tgt.Seed(ctx, ds); err != nil {
+		t.Fatal(err)
+	}
+	histPath := filepath.Join(t.TempDir(), "h.jsonl")
+	hw, err := history.Create(histPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Run(ctx, Config{Data: ds, Mix: DefaultMix(Concentrated), Workers: []int{4, 16},
+		Stage: 1500 * time.Millisecond, Warmup: 300 * time.Millisecond, History: hw}, tgt)
+	hw.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep.Target = tgt.Name()
+	if len(rep.Stages) != 2 || rep.MaxSustainable == nil {
+		t.Fatalf("report: %+v", rep)
+	}
+	for _, s := range rep.Stages {
+		if s.Throughput <= 0 || s.HoldsPerSec <= 0 || s.All.P95 <= 0 || s.ErrorRate != 0 {
+			t.Fatalf("stage %d numbers: %+v", s.Stage, s)
+		}
+	}
+	var buf bytes.Buffer
+	if err := rep.WriteCSV(&buf); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := csv.NewReader(&buf).ReadAll()
+	if err != nil || len(rows) < 1+2*2 || rows[0][0] != "target" {
+		t.Fatalf("csv: %d rows, %v", len(rows), err)
+	}
+
+	ops, _ := history.ReadFiles(histPath)
+	d := lc.Converge(5 * time.Second)
+	var cr check.Report
+	check.State(&cr, d)
+	check.History(&cr, d, ops)
+	check.Finish(&cr)
+	if !cr.Pass || cr.ConfirmedBookings == 0 {
+		t.Fatalf("history check: %+v", cr)
+	}
+	rep.Print(&buf)
+	t.Logf("\n%s", buf.String()[strings.Index(buf.String(), "target="):])
+}
+
+// The stop rule ends a step-load run as soon as a stage breaks the SLO, and
+// then reports no "max sustainable" stage.
+func TestStopsWhenSLOBreaks(t *testing.T) {
+	tgt := NewMemTarget()
+	ds := Dataset{RunID: "t2", Workload: Spread, Clinics: 10, SlotsPerClinic: 50}
+	tgt.Seed(context.Background(), ds)
+	rep, err := Run(context.Background(), Config{Data: ds, Mix: DefaultMix(Spread), Workers: []int{2, 4, 8},
+		Stage: 300 * time.Millisecond, SLOP95: time.Nanosecond}, tgt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Stages) != 1 || rep.MaxSustainable != nil || !strings.Contains(rep.StopReason, "SLO") {
+		t.Fatalf("stages=%d max=%v stop=%q", len(rep.Stages), rep.MaxSustainable, rep.StopReason)
+	}
+}
+
+// Open loop sends at the scheduled rate whatever the latency is; a slow store
+// shows up as latency, not as a lower request rate.
+func TestOpenLoopMeasuresFromSchedule(t *testing.T) {
+	slow := &slowStore{delay: 20 * time.Millisecond}
+	rep, err := Run(context.Background(), Config{Data: Dataset{RunID: "t3", Workload: HotSlot, Clinics: 1, SlotsPerClinic: 1},
+		Mix: Mix{Hold: 100}, Rates: []int{200}, Stage: time.Second, Warmup: 200 * time.Millisecond}, slow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := rep.Stages[0]
+	if s.Throughput < 150 || s.Throughput > 250 {
+		t.Fatalf("open loop sent %.0f req/s, want about 200", s.Throughput)
+	}
+	if s.All.P50 < 20*time.Millisecond {
+		t.Fatalf("p50 %v is below the store's 20ms delay", s.All.P50)
+	}
+}
+
+type slowStore struct{ delay time.Duration }
+
+func (s *slowStore) Hold(ctx context.Context, c, sl, p, k string) (slotstore.Hold, error) {
+	time.Sleep(s.delay)
+	return slotstore.Hold{}, slotstore.ErrSlotTaken
+}
+func (s *slowStore) Confirm(context.Context, slotstore.Hold) error { return nil }
+func (s *slowStore) Release(context.Context, slotstore.Hold) error { return nil }
+func (s *slowStore) ListOpen(context.Context, string, string) ([]slotstore.Slot, error) {
+	return nil, nil
+}
+
+// The API target speaks the booking API's JSON and error codes (checked
+// against a stand-in server with the same routes as src/api).
+func TestAPITargetProtocol(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/holds":
+			if r.Header.Get("Idempotency-Key") == "" {
+				w.WriteHeader(400)
+				return
+			}
+			if strings.Contains(readAll(r), `"slot_id":"taken"`) {
+				w.WriteHeader(409)
+				w.Write([]byte(`{"error":"slot_taken"}`))
+				return
+			}
+			w.WriteHeader(201)
+			w.Write([]byte(`{"clinic_id":"c","slot_id":"s","patient_id":"p","expires_at":"2026-12-14T09:05:00Z"}`))
+		case r.URL.Path == "/holds/confirm":
+			w.Write([]byte(`{"status":"booked"}`))
+		case r.URL.Path == "/holds/release":
+			w.WriteHeader(410)
+			w.Write([]byte(`{"error":"hold_expired"}`))
+		case r.URL.Path == "/clinics/c/slots":
+			w.Write([]byte(`[{"clinic_id":"c","slot_id":"s","type":"covid-vaccine","start":"2026-12-14T09:00:00Z","status":"free"}]`))
+		default:
+			w.WriteHeader(500)
+		}
+	}))
+	defer srv.Close()
+	api := NewAPITarget(srv.URL)
+	ctx := context.Background()
+	h, err := api.Hold(ctx, "c", "s", "p", "k")
+	if err != nil || h.ExpiresAt.IsZero() {
+		t.Fatalf("hold: %+v %v", h, err)
+	}
+	if _, err := api.Hold(ctx, "c", "taken", "p", "k"); Outcome(err) != OutSlotTaken {
+		t.Fatalf("taken: %v", err)
+	}
+	if err := api.Confirm(ctx, h); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.Release(ctx, h); Outcome(err) != OutHoldExpired {
+		t.Fatalf("release: %v", err)
+	}
+	if sl, err := api.ListOpen(ctx, "c", ApptType); err != nil || len(sl) != 1 {
+		t.Fatalf("list: %v %v", sl, err)
+	}
+	srv.Close()
+	if _, err := api.Hold(ctx, "c", "s", "p", "k"); Outcome(err) != OutUnknown {
+		t.Fatalf("server down should be an unknown outcome, got %v", err)
+	}
+}
+
+func readAll(r *http.Request) string {
+	var b bytes.Buffer
+	b.ReadFrom(r.Body)
+	return b.String()
+}
