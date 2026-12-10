@@ -24,7 +24,17 @@ const (
 	PathExport  = "/export"
 	PathHealth  = "/health"
 	PathMetrics = "/metrics"
+
+	// Admin endpoints for fault injection (only with raftnode -admin).
+	PathAdminCrash   = "/admin/crash"   // exit immediately, like kill -9
+	PathAdminIsolate = "/admin/isolate" // body IsolateRequest: cut Raft traffic to/from these peers
+	PathAdminHeal    = "/admin/heal"    // undo isolate
 )
+
+// IsolateRequest is the body of POST /admin/isolate.
+type IsolateRequest struct {
+	Peers []string `json:"peers"`
+}
 
 // HoldRequest is the body of POST /v1/hold.
 type HoldRequest struct {

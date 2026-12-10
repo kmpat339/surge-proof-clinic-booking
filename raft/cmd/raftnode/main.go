@@ -57,6 +57,7 @@ func run(log *slog.Logger) error {
 		inflight   = flag.Int("max-inflight-batches", envInt("MAX_INFLIGHT_BATCHES", 0), "max proposed-but-unapplied entries (0 = default) [MAX_INFLIGHT_BATCHES]")
 		preVote    = flag.Bool("prevote", envBool("PREVOTE", true), "Pre-Vote elections [PREVOTE]")
 		quorum     = flag.Bool("check-quorum", envBool("CHECK_QUORUM", true), "CheckQuorum and leader leases [CHECK_QUORUM]")
+		admin      = flag.Bool("admin", envBool("ADMIN_ENDPOINTS", false), "enable /admin fault-injection endpoints; experiments only [ADMIN_ENDPOINTS]")
 	)
 	flag.Parse()
 
@@ -105,6 +106,10 @@ func run(log *slog.Logger) error {
 	srv := server.New(rep, ap)
 	srv.Drops = tr.Dropped.Load
 	srv.Core = coreMetrics
+	if *admin {
+		srv.Admin = &nodeAdmin{tr: tr, log: log}
+		log.Warn("admin fault-injection endpoints are ON (experiments only)")
+	}
 	httpSrv := &http.Server{Addr: *apiListen, Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second}
 	httpErr := make(chan error, 1)
 	go func() { httpErr <- httpSrv.ListenAndServe() }()
@@ -134,6 +139,29 @@ func run(log *slog.Logger) error {
 		stopErr = err
 	}
 	return stopErr
+}
+
+// nodeAdmin implements fault injection for experiments.
+type nodeAdmin struct {
+	tr  *core.TCPTransport
+	log *slog.Logger
+}
+
+// Crash exits at once: no WAL close, no graceful shutdown, like kill -9.
+// Everything acknowledged is already fsynced, so nothing acknowledged is lost.
+func (a *nodeAdmin) Crash() {
+	a.log.Warn("admin: crashing now (no clean shutdown)")
+	os.Exit(137)
+}
+
+func (a *nodeAdmin) Isolate(peers []string) {
+	a.log.Warn("admin: isolating", "peers", peers)
+	a.tr.Block(peers...)
+}
+
+func (a *nodeAdmin) Heal() {
+	a.log.Warn("admin: healing partition")
+	a.tr.Unblock()
 }
 
 func env(k, def string) string {

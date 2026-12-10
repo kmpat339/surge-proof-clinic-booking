@@ -90,7 +90,9 @@ func (c *Cluster) startWith(id string, ln net.Listener) {
 		c.t.Fatal(err)
 	}
 	rep := replica.New(n, booking.NewFSM(), c.opts.Replica)
-	var h http.Handler = server.New(rep, c.Addr).Handler()
+	srv0 := server.New(rep, c.Addr)
+	srv0.Admin = &admin{c: c, id: id}
+	var h http.Handler = srv0.Handler()
 	if c.opts.Wrap != nil {
 		h = c.opts.Wrap(id, h)
 	}
@@ -209,3 +211,14 @@ func (c *Cluster) Converge(timeout time.Duration) booking.Dump {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// admin injects faults for loadgen tests: crash = Kill, isolate = cut every
+// link of this node on the simulated network.
+type admin struct {
+	c  *Cluster
+	id string
+}
+
+func (a *admin) Crash()           { a.c.Kill(a.id) }
+func (a *admin) Isolate([]string) { a.c.Net.Isolate(a.id) }
+func (a *admin) Heal()            { a.c.Net.Heal() }

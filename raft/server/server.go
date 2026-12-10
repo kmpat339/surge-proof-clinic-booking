@@ -29,9 +29,18 @@ type Server struct {
 	Drops func() uint64
 	// Core, if set, adds the Raft core's fsync and commit timings to /metrics.
 	Core *CoreMetrics
+	// Admin, if set, enables the fault-injection endpoints (experiments only).
+	Admin Admin
 
 	httpReqs *metrics.CounterVec
 	httpLat  *metrics.HistogramVec
+}
+
+// Admin injects faults into this node for experiments R1-R3.
+type Admin interface {
+	Crash()                 // stop at once, with no clean shutdown (like kill -9)
+	Isolate(peers []string) // drop Raft traffic to and from these peers
+	Heal()                  // undo Isolate
 }
 
 // New creates the server for a replica. apiAddrs lets non-leaders tell
@@ -55,6 +64,30 @@ func (s *Server) Handler() http.Handler {
 	route("GET "+wire.PathExport, s.export)
 	// Not counted in http_requests_total (scrapes and health checks are noise).
 	mux.Handle("GET "+wire.PathMetrics, s.registry().Handler())
+	if s.Admin != nil {
+		mux.HandleFunc("POST "+wire.PathAdminCrash, func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, http.StatusAccepted, wire.OK{Status: "crashing"})
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			go func() {
+				time.Sleep(20 * time.Millisecond) // let the reply reach the caller
+				s.Admin.Crash()
+			}()
+		})
+		mux.HandleFunc("POST "+wire.PathAdminIsolate, func(w http.ResponseWriter, r *http.Request) {
+			var req wire.IsolateRequest
+			if !readJSON(w, r, &req) {
+				return
+			}
+			s.Admin.Isolate(req.Peers)
+			writeJSON(w, http.StatusOK, wire.OK{Status: "isolated"})
+		})
+		mux.HandleFunc("POST "+wire.PathAdminHeal, func(w http.ResponseWriter, _ *http.Request) {
+			s.Admin.Heal()
+			writeJSON(w, http.StatusOK, wire.OK{Status: "healed"})
+		})
+	}
 	mux.HandleFunc("GET "+wire.PathHealth, func(w http.ResponseWriter, _ *http.Request) {
 		// Cheap and local: the process is up. Leadership is in /status.
 		writeJSON(w, http.StatusOK, wire.OK{Status: "ok"})
