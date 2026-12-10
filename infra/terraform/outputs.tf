@@ -1,0 +1,95 @@
+output "region" {
+  value = var.aws_region
+}
+
+output "alb_url" {
+  description = "Base URL of the booking API"
+  value       = "http://${module.booking_service.alb_dns_name}"
+}
+
+output "cluster_name" {
+  value = module.booking_service.cluster_name
+}
+
+output "service_name" {
+  value = module.booking_service.service_name
+}
+
+output "target_group_arn" {
+  description = "Used by set-tasks.sh and fault-inject.sh to read target health"
+  value       = module.booking_service.target_group_arn
+}
+
+output "log_group" {
+  value = module.booking_service.log_group_name
+}
+
+output "autoscaling_enabled" {
+  value = var.autoscaling_enabled
+}
+
+output "booking_repository_url" {
+  value = module.ecr.repository_urls["${var.project}-booking"]
+}
+
+output "raft_node_repository_url" {
+  value = module.ecr.repository_urls["${var.project}-raft-node"]
+}
+
+output "loadgen_repository_url" {
+  value = module.ecr.repository_urls["${var.project}-loadgen"]
+}
+
+output "table_name" {
+  description = "The slot store's table (TABLE_NAME)"
+  value       = module.data.table_names["slots"]
+}
+
+output "table_names" {
+  value = module.data.table_names
+}
+
+output "redis_cluster_id" {
+  value = module.cache.cluster_id
+}
+
+output "redis_address" {
+  description = "host:port, reachable only from the booking tasks"
+  value       = module.cache.address
+}
+
+output "waiting_room_queue_url" {
+  value = module.waiting_room.queue_url
+}
+
+output "grafana_url" {
+  description = "Login: admin / terraform output -raw grafana_admin_password"
+  value       = "http://${module.booking_service.alb_dns_name}:3000"
+}
+
+output "prometheus_url" {
+  value = "http://${module.booking_service.alb_dns_name}:9090"
+}
+
+output "grafana_admin_password" {
+  value     = module.monitoring.grafana_admin_password
+  sensitive = true
+}
+
+output "monitoring_service_name" {
+  value = module.monitoring.service_name
+}
+
+output "operator_cidrs" {
+  description = "IPs that can open Grafana and Prometheus"
+  value       = var.operator_cidrs
+}
+
+output "dashboard_url" {
+  value = module.dashboard.url
+}
+
+output "booking_environment" {
+  description = "Env vars every booking task gets (the service contract)"
+  value       = module.booking_service.environment
+}

@@ -1,0 +1,88 @@
+# Checks on every pull request and every push to main. No AWS credentials needed:
+# this only proves the code, Terraform, image and scripts are sound before anyone
+# deploys them. Deploying stays a separate, deliberate step.
+name: checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# A newer push to the same branch cancels the older run
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  terraform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - name: Format
+        run: terraform -chdir=infra/terraform fmt -check -recursive
+      - name: Validate
+        run: |
+          terraform -chdir=infra/terraform init -backend=false -input=false
+          terraform -chdir=infra/terraform validate
+
+  go:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # the booking service (repo root module), the smoke-test server, the discovery
+        # sidecar, and the ./setup.sh wizard
+        module: [".", "infra/smoke", "infra/monitoring/discovery", "infra/setup"]
+    defaults:
+      run:
+        working-directory: ${{ matrix.module }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          # go.mod, not go.sum: the root module has no dependencies yet, so no go.sum
+          cache-dependency-path: ${{ matrix.module }}/go.mod
+      - name: Build
+        run: go build ./...
+      - name: Vet
+        run: go vet ./...
+      # -race: the double-booking race test (src/slotstore) must hold under the race detector
+      - name: Test
+        run: go test -race -count=1 ./...
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build smoke-test image
+        run: docker build --platform linux/amd64 -f infra/smoke/Dockerfile infra/smoke
+      - name: Build monitoring images
+        run: |
+          for c in prometheus grafana discovery; do
+            docker build --platform linux/amd64 infra/monitoring/$c
+          done
+      - name: Check Prometheus config
+        run: docker run --rm -v "$PWD/infra/monitoring/prometheus:/p:ro" --entrypoint promtool prom/prometheus:v3.5.0 check config /p/prometheus.yml
+      - name: Check Grafana dashboards are valid JSON
+        run: for f in infra/monitoring/grafana/dashboards/*.json; do jq empty "$f"; done
+      - name: Build booking image
+        run: |
+          if [ -f Dockerfile ]; then
+            docker build --platform linux/amd64 .
+          else
+            echo "no Dockerfile at the repo root yet; skipping"
+          fi
+
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # shellcheck ships on the GitHub ubuntu runners; settings in .shellcheckrc
+      - name: Shellcheck
+        run: shellcheck -x setup.sh infra/scripts/*.sh

@@ -1,0 +1,21 @@
+# Both data sources are created on startup, so a fresh task needs no clicking.
+apiVersion: 1
+
+datasources:
+  # per-task metrics from the booking servers (same task, so localhost)
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://localhost:9090
+    isDefault: true
+    jsonData:
+      timeInterval: 5s   # matches the scrape interval
+
+  # ALB, ECS, DynamoDB, SQS, Redis; credentials come from the task role (LabRole)
+  - name: CloudWatch
+    uid: cloudwatch
+    type: cloudwatch
+    jsonData:
+      authType: default
+      defaultRegion: $AWS_REGION
