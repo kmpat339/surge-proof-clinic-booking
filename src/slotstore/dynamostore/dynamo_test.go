@@ -146,3 +146,100 @@ func TestHoldAfterExpiry(t *testing.T) {
 		t.Fatalf("expected hold on expired slot to work, got %v", err)
 	}
 }
+
+// Confirm works once, again on retry, and never for another patient.
+func TestConfirmRetryIsSafe(t *testing.T) {
+	st := newTestStore(t, openSlot())
+	ctx := context.Background()
+
+	h, err := st.Hold(ctx, "clinic-1", slotID, "p1", "key-A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Confirm(ctx, h); err != nil {
+		t.Fatalf("first confirm: %v", err)
+	}
+	if err := st.Confirm(ctx, h); err != nil {
+		t.Fatalf("retried confirm should succeed, got %v", err)
+	}
+	other := h
+	other.PatientID = "p2"
+	if err := st.Confirm(ctx, other); !errors.Is(err, slotstore.ErrHoldExpired) {
+		t.Fatalf("other patient: expected ErrHoldExpired, got %v", err)
+	}
+}
+
+// An expired hold can't be confirmed, and a missing slot gives ErrHoldExpired.
+func TestConfirmExpiredOrMissing(t *testing.T) {
+	expired := openSlot()
+	expired["status"] = str("held")
+	expired["held_by"] = str("p1")
+	expired["hold_until"] = millis(time.Now().Add(-time.Minute))
+	st := newTestStore(t, expired)
+	ctx := context.Background()
+
+	if err := st.Confirm(ctx, slotstore.Hold{ClinicID: "clinic-1", SlotID: slotID, PatientID: "p1"}); !errors.Is(err, slotstore.ErrHoldExpired) {
+		t.Fatalf("expired hold: expected ErrHoldExpired, got %v", err)
+	}
+	if err := st.Confirm(ctx, slotstore.Hold{ClinicID: "clinic-1", SlotID: "nope", PatientID: "p1"}); !errors.Is(err, slotstore.ErrHoldExpired) {
+		t.Fatalf("missing slot: expected ErrHoldExpired, got %v", err)
+	}
+}
+
+// Release reopens the slot (it shows in ListOpen again); a second release fails.
+func TestReleaseReopensSlot(t *testing.T) {
+	st := newTestStore(t, openSlot())
+	ctx := context.Background()
+
+	h, _ := st.Hold(ctx, "clinic-1", slotID, "p1", "key-A")
+	if open, _ := st.ListOpen(ctx, "clinic-1", "covid-vaccine"); len(open) != 0 {
+		t.Fatalf("held slot should not be listed, got %+v", open)
+	}
+	if err := st.Release(ctx, h); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if open, _ := st.ListOpen(ctx, "clinic-1", "covid-vaccine"); len(open) != 1 {
+		t.Fatalf("released slot should be listed again, got %+v", open)
+	}
+	if err := st.Release(ctx, h); !errors.Is(err, slotstore.ErrHoldExpired) {
+		t.Fatalf("second release: expected ErrHoldExpired, got %v", err)
+	}
+}
+
+// ListOpen keeps open and expired-hold slots of the asked type, and drops live
+// holds, bookings, other types, and other clinics.
+func TestListOpenFilters(t *testing.T) {
+	slot := func(id, typ, status string, holdUntil time.Duration) map[string]types.AttributeValue {
+		it := map[string]types.AttributeValue{
+			"clinic_id": str("clinic-1"), "slot_id": str(id), "type": str(typ), "status": str(status),
+			"start": str("2026-12-14T" + id[len(id)-5:] + ":00Z"),
+		}
+		if status == "held" {
+			it["held_by"] = str("someone")
+			it["hold_until"] = millis(time.Now().Add(holdUntil))
+		}
+		return it
+	}
+	otherClinic := openSlot()
+	otherClinic["clinic_id"] = str("clinic-2")
+
+	st := newTestStore(t,
+		slot("2026-12-14T09:00", "covid-vaccine", "open", 0),            // keep
+		slot("2026-12-14T09:15", "covid-vaccine", "held", -time.Minute), // keep: hold expired
+		slot("2026-12-14T09:30", "covid-vaccine", "held", time.Minute),  // drop: live hold
+		slot("2026-12-14T09:45", "covid-vaccine", "booked", 0),          // drop: booked
+		slot("2026-12-14T10:00", "flu-shot", "open", 0),                 // drop: other type
+		otherClinic, // drop: other clinic
+	)
+
+	open, err := st.ListOpen(context.Background(), "clinic-1", "covid-vaccine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(open) != 2 || open[0].SlotID != "2026-12-14T09:00" || open[1].SlotID != "2026-12-14T09:15" {
+		t.Fatalf("expected 09:00 and 09:15, got %+v", open)
+	}
+	if open[1].Status != slotstore.StatusOpen || open[0].Start.Hour() != 9 {
+		t.Fatalf("expected status open and a parsed start time, got %+v", open[1])
+	}
+}

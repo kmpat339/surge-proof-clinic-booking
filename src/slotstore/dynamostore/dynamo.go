@@ -30,8 +30,7 @@ type Store struct {
 }
 
 // compile-time check: the build fails if Store stops matching the slotstore.Store interface
-// (fails for now, until Confirm, Release and ListOpen are added)
-// var _ slotstore.Store = (*Store)(nil)
+var _ slotstore.Store = (*Store)(nil)
 
 // New wraps an existing DynamoDB client.
 // Input: the client and the table name. Output: the store.
@@ -111,6 +110,109 @@ func (s *Store) Hold(ctx context.Context, clinicID, slotID, patientID, idempoten
 	}
 
 	return slotstore.Hold{ClinicID: clinicID, SlotID: slotID, PatientID: patientID, ExpiresAt: until}, nil
+}
+
+// Confirm turns a live hold into a booking with one conditional write: only if
+// the slot is held by this patient and not expired, or already booked by this
+// patient (a retry after a lost reply, which reports success again).
+// Input: the Hold receipt. Output: nil, ErrHoldExpired, or a DynamoDB error.
+func (s *Store) Confirm(ctx context.Context, h slotstore.Hold) error {
+	_, err := s.db.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                aws.String(s.table),
+		Key:                      itemKey(h.ClinicID, h.SlotID),
+		UpdateExpression:         aws.String("SET #st = :booked REMOVE hold_until"), // bookings don't expire
+		ConditionExpression:      aws.String("held_by = :p AND ((#st = :held AND hold_until > :now) OR #st = :booked)"),
+		ExpressionAttributeNames: map[string]string{"#st": "status"},
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":booked": str(string(slotstore.StatusBooked)),
+			":held":   str(string(slotstore.StatusHeld)),
+			":p":      str(h.PatientID),
+			":now":    millis(time.Now()),
+		},
+	})
+	return holdErr(err)
+}
+
+// Release gives a held slot back early with one conditional write: only if it
+// is still held by this patient and not expired.
+// Input: the Hold receipt. Output: nil, ErrHoldExpired, or a DynamoDB error.
+func (s *Store) Release(ctx context.Context, h slotstore.Hold) error {
+	_, err := s.db.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                aws.String(s.table),
+		Key:                      itemKey(h.ClinicID, h.SlotID),
+		UpdateExpression:         aws.String("SET #st = :open REMOVE held_by, hold_until, hold_key"), // back to a clean open slot
+		ConditionExpression:      aws.String("#st = :held AND held_by = :p AND hold_until > :now"),
+		ExpressionAttributeNames: map[string]string{"#st": "status"},
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":open": str(string(slotstore.StatusOpen)),
+			":held": str(string(slotstore.StatusHeld)),
+			":p":    str(h.PatientID),
+			":now":  millis(time.Now()),
+		},
+	})
+	return holdErr(err)
+}
+
+// holdErr maps a failed Confirm/Release condition to ErrHoldExpired (the slot
+// is missing, not held by this patient, or the hold ran out); other errors pass through.
+func holdErr(err error) error {
+	var failed *types.ConditionalCheckFailedException
+	if errors.As(err, &failed) {
+		return slotstore.ErrHoldExpired
+	}
+	return err // nil on success
+}
+
+// ListOpen returns the slots of one type at a clinic that can be held now:
+// open, or held with an expired hold (shown as open).
+// It Queries the clinic's partition (all its slots, sorted by slot_id), and a
+// filter drops the rest. The filter runs inside DynamoDB after reading, so it
+// still reads (and bills for) every slot of the clinic.
+// Reads are eventually consistent (half the cost): a slightly stale list is
+// fine, because Hold re-checks the slot with its condition anyway.
+// Input: clinicID, apptType. Output: the slots (may be empty), or a DynamoDB error.
+func (s *Store) ListOpen(ctx context.Context, clinicID, apptType string) ([]slotstore.Slot, error) {
+	// type and status are reserved words, hence the #placeholders
+	paginator := dynamodb.NewQueryPaginator(s.db, &dynamodb.QueryInput{
+		TableName:                aws.String(s.table),
+		KeyConditionExpression:   aws.String("clinic_id = :c"),
+		FilterExpression:         aws.String("#ty = :t AND (#st = :open OR (#st = :held AND hold_until < :now))"),
+		ExpressionAttributeNames: map[string]string{"#ty": "type", "#st": "status"},
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":c":    str(clinicID),
+			":t":    str(apptType),
+			":open": str(string(slotstore.StatusOpen)),
+			":held": str(string(slotstore.StatusHeld)),
+			":now":  millis(time.Now()),
+		},
+	})
+
+	open := []slotstore.Slot{}     // empty list, not nil, so the API returns [] instead of null
+	for paginator.HasMorePages() { // one Query returns at most 1 MB, so keep asking for the next page
+		page, err := paginator.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range page.Items {
+			start, _ := time.Parse(time.RFC3339, getS(item, "start")) // zero time if missing
+			open = append(open, slotstore.Slot{
+				ClinicID: getS(item, "clinic_id"),
+				SlotID:   getS(item, "slot_id"),
+				Type:     getS(item, "type"),
+				Start:    start,
+				Status:   slotstore.StatusOpen,
+			})
+		}
+	}
+	return open, nil
+}
+
+// getS reads a string attribute from an item, or "" if it's missing or not a string.
+func getS(item map[string]types.AttributeValue, name string) string {
+	if v, ok := item[name].(*types.AttributeValueMemberS); ok { // type assertion: "is it a string attribute?"
+		return v.Value
+	}
+	return ""
 }
 
 // itemKey builds the primary key (partition + sort key) of one slot item.
