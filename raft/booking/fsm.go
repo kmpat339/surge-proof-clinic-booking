@@ -555,3 +555,73 @@ func (f *FSM) CheckInvariants() error {
 	}
 	return nil
 }
+
+// ---------------------------------------------------------------- fast path
+
+// Precheck is the answer to a Hold computed from committed state, without
+// changing anything.
+type Precheck struct {
+	// Decided means Result is final: the leader can answer without the log.
+	Decided bool
+	Result  Result
+	// Replay means Result is a stored answer for this idempotency key.
+	Replay bool
+	// For a pool that is not decided: doses that committed state still has.
+	Pool      bool
+	Available uint32
+}
+
+// PrecheckHold answers a Hold from committed state when the answer cannot
+// depend on anything still in flight. It runs the same checks, in the same
+// order, as applying the Hold, so a fast answer is the answer the log would
+// give. It never grants a hold: granting changes state and needs the log.
+//
+// now is the leader's clock. Holds that have expired by now count as gone.
+func (f *FSM) PrecheckHold(c Command, now time.Time) Precheck {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.now.After(now) {
+		// Same rule as the leader's timestamps: never judge expiry at a time
+		// earlier than the state machine has already reached.
+		now = f.now
+	}
+	if c.IdemKey != "" {
+		if rec, ok := f.idem[c.Patient+"\x00"+c.IdemKey]; ok {
+			return Precheck{Decided: true, Replay: true, Result: rec.res}
+		}
+	}
+	k := key(c.Clinic, c.ID)
+	if p, ok := f.pools[k]; ok {
+		if h, ok := p.holds[c.Patient]; ok && (h.booked || now.Before(h.expires)) {
+			return Precheck{Decided: true, Result: Result{Code: CodePatientHasHold}}
+		}
+		if f.liveHoldAt(c.Patient, now) {
+			return Precheck{Decided: true, Result: Result{Code: CodePatientHasHold}}
+		}
+		avail := f.dosesAvailable(p, now)
+		if avail == 0 {
+			return Precheck{Decided: true, Result: Result{Code: CodeSlotTaken}}
+		}
+		return Precheck{Pool: true, Available: avail}
+	}
+	s, ok := f.slots[k]
+	if !ok {
+		return Precheck{Decided: true, Result: Result{Code: CodeNotFound}}
+	}
+	if s.Status == slotstore.StatusBooked || (s.Status == slotstore.StatusHeld && now.Before(s.HoldUntil)) {
+		return Precheck{Decided: true, Result: Result{Code: CodeSlotTaken}}
+	}
+	if f.liveHoldAt(c.Patient, now) {
+		return Precheck{Decided: true, Result: Result{Code: CodePatientHasHold}}
+	}
+	return Precheck{}
+}
+
+// liveHoldAt is hasLiveHold for reads: it does not clean up expired records.
+func (f *FSM) liveHoldAt(patient string, now time.Time) bool {
+	if f.policy&PolicyOneHoldPerPatient == 0 {
+		return false
+	}
+	a, ok := f.active[patient]
+	return ok && now.Before(a.expires)
+}

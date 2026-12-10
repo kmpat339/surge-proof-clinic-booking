@@ -53,8 +53,11 @@ type Status struct {
 	// CommittedInTerm is true once the leader has committed an entry from its
 	// own term (its no-op). Before that it does not know the full commit index.
 	CommittedInTerm bool
-	Elections       uint64 // elections this node started
-	LeaderChanges   uint64 // times this node saw a new leader
+	// TermStart is the index of this leader's no-op (leader only). Every write
+	// any earlier leader acknowledged is at or before it.
+	TermStart     uint64
+	Elections     uint64 // elections this node started
+	LeaderChanges uint64 // times this node saw a new leader
 }
 
 // LeaseValid reports whether the leader can answer reads from its own state
@@ -131,7 +134,8 @@ type Node struct {
 	lastLeaderSeen   time.Time // when we last heard from a valid leader (zero = never)
 	startedAt        time.Time
 
-	progress map[string]*progress
+	progress  map[string]*progress
+	termStart uint64 // index of our no-op while leader
 	// Leases: every message from the leader carries the current round number
 	// (ctx); roundSent records when each round started.
 	ctx        uint64
@@ -328,10 +332,12 @@ func (n *Node) publish() {
 		ID: n.cfg.ID, Role: n.role, Term: n.hs.Term, Leader: n.leader,
 		Commit: n.commit, LastIndex: n.lastIndex(), LeaseUntil: n.leaseUntil,
 		CommittedInTerm: n.role == Leader && n.term(n.commit) == n.hs.Term,
+		TermStart:       n.termStart,
 		Elections:       n.elections, LeaderChanges: n.leaderChanges,
 	}
 	if n.role != Leader {
 		s.LeaseUntil = time.Time{}
+		s.TermStart = 0
 	}
 	n.status.Store(s)
 }
@@ -567,7 +573,8 @@ func (n *Node) becomeLeader() {
 	}
 	n.cfg.Logf("%s: -> LEADER (term %d)", n.cfg.ID, n.hs.Term)
 	// Commit a no-op from our own term; that also commits every earlier entry.
-	n.appendLocal(0, []Entry{{Index: n.lastIndex() + 1, Term: n.hs.Term, Type: EntryNoop}})
+	n.termStart = n.lastIndex() + 1
+	n.appendLocal(0, []Entry{{Index: n.termStart, Term: n.hs.Term, Type: EntryNoop}})
 	n.broadcastAppend()
 	n.maybeCommit() // single-node cluster
 }
