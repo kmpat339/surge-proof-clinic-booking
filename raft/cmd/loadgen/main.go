@@ -1,0 +1,238 @@
+// Command loadgen seeds a slot store and drives it with the E1/E6 workloads.
+//
+//	loadgen seed -target raft -nodes 10.0.1.10:7000,10.0.2.10:7000,10.0.3.10:7000 -workload concentrated -run-id r1
+//	loadgen run  -target raft -nodes ... -workload concentrated -run-id r1 -workers 8,16,32,64,128,256 \
+//	             -stage 30s -warmup 5s -csv r1.csv -json r1.json -history r1.jsonl
+//
+//	loadgen seed -target dynamodb -table clinic-slots -workload concentrated -run-id r2
+//	loadgen run  -target dynamodb -table clinic-slots -workload concentrated -run-id r2 ...
+//
+//	loadgen run  -target api -api http://<alb-address> -workload spread -run-id r1 ...   (store seeded first)
+//	loadgen run  -target memory -workload spread -stage 5s                                (smoke test, seeds itself)
+//
+// The dataset (clinic and slot IDs) follows from -workload, -run-id, -clinics
+// and -slots, so "seed" and "run" agree without talking to each other. Use a
+// new -run-id for every run so runs never share slots.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/client"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/history"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/loadgen"
+)
+
+func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
+
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || (args[0] != "seed" && args[0] != "run") {
+		fmt.Fprintln(stderr, "usage: loadgen seed|run [flags]   (loadgen run -h for flags)")
+		return 2
+	}
+	cmd := args[0]
+	fs := flag.NewFlagSet("loadgen "+cmd, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var (
+		target    = fs.String("target", "raft", "raft | dynamodb | api | memory")
+		nodes     = fs.String("nodes", os.Getenv("RAFT_NODES"), "raft: node API addresses, comma-separated [RAFT_NODES]")
+		apiURL    = fs.String("api", "", "api: booking API base URL")
+		table     = fs.String("table", os.Getenv("TABLE_NAME"), "dynamodb: table name [TABLE_NAME]")
+		endpoint  = fs.String("dynamo-endpoint", os.Getenv("DYNAMODB_ENDPOINT"), "dynamodb: endpoint (DynamoDB Local); empty = AWS")
+		workload  = fs.String("workload", loadgen.Spread, "spread | concentrated | hotslot")
+		runID     = fs.String("run-id", "lg"+time.Now().Format("0102-150405"), "prefix for this run's clinic IDs")
+		clinics   = fs.Int("clinics", 0, "override the workload's number of clinics")
+		slots     = fs.Int("slots", 0, "override the workload's slots per clinic")
+		oneHold   = fs.Bool("one-hold-per-patient", false, "raft: enforce one active hold per patient (the DynamoDB store does not)")
+		mixFlag   = fs.String("mix", "", "op mix, e.g. browse=70,hold=15,confirm=10,release=5 (default: the workload's)")
+		workers   = fs.String("workers", "8,16,32,64,128,256,512", "closed-loop step load: workers per stage")
+		rates     = fs.String("rates", "", "open-loop load: requests/s per stage (instead of -workers)")
+		stage     = fs.Duration("stage", 30*time.Second, "length of each stage")
+		warmup    = fs.Duration("warmup", 5*time.Second, "excluded from each stage's numbers")
+		timeout   = fs.Duration("timeout", 5*time.Second, "per-request timeout (a timeout is an unknown outcome)")
+		sloP95    = fs.Duration("slo-p95", 500*time.Millisecond, "stop when a stage's P95 exceeds this")
+		sloErr    = fs.Float64("slo-errors", 0.01, "stop when a stage's error rate exceeds this")
+		noStop    = fs.Bool("no-stop", false, "run every stage even after the SLO breaks")
+		seedFirst = fs.Bool("seed-first", false, "run: seed the dataset before running")
+		histPath  = fs.String("history", "", "run: write every operation here (for raftcheck)")
+		csvPath   = fs.String("csv", "", "run: write per-stage results as CSV")
+		jsonPath  = fs.String("json", "", "run: write the full report as JSON")
+		seed      = fs.Int64("seed", 1, "random seed for the workload")
+	)
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	fail := func(format string, a ...any) int {
+		fmt.Fprintf(stderr, "loadgen: "+format+"\n", a...)
+		return 2
+	}
+
+	ds, err := loadgen.DefaultDataset(*workload, *runID)
+	if err != nil {
+		return fail("%v", err)
+	}
+	if *clinics > 0 {
+		ds.Clinics = *clinics
+	}
+	if *slots > 0 {
+		ds.SlotsPerClinic = *slots
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	var tgt loadgen.Target
+	switch *target {
+	case "raft":
+		if *nodes == "" {
+			return fail("-target raft needs -nodes")
+		}
+		rt, err := loadgen.NewRaftTarget(client.ParseNodes(*nodes))
+		if err != nil {
+			return fail("%v", err)
+		}
+		rt.OneHoldPerPatient = *oneHold
+		tgt = rt
+	case "dynamodb":
+		if *table == "" {
+			return fail("-target dynamodb needs -table")
+		}
+		tgt, err = newDynamoTarget(ctx, *table, *endpoint)
+		if err != nil {
+			return fail("%v", err)
+		}
+	case "api":
+		if *apiURL == "" {
+			return fail("-target api needs -api")
+		}
+		tgt = loadgen.NewAPITarget(*apiURL)
+	case "memory":
+		tgt = loadgen.NewMemTarget()
+		*seedFirst = true // it lives in this process
+	default:
+		return fail("unknown -target %q", *target)
+	}
+
+	if cmd == "seed" || *seedFirst {
+		start := time.Now()
+		sctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+		err := tgt.Seed(sctx, ds)
+		cancel()
+		if err != nil {
+			return fail("seed: %v", err)
+		}
+		fmt.Fprintf(stdout, "seeded %d slots (%d clinics x %d) into %s as run %q in %v\n",
+			ds.Size(), ds.Clinics, ds.SlotsPerClinic, tgt.Name(), ds.RunID, time.Since(start).Round(time.Millisecond))
+		if cmd == "seed" {
+			return 0
+		}
+	}
+
+	mix := loadgen.DefaultMix(*workload)
+	if *mixFlag != "" {
+		if mix, err = loadgen.ParseMix(*mixFlag); err != nil {
+			return fail("%v", err)
+		}
+	}
+	cfg := loadgen.Config{Data: ds, Mix: mix, Stage: *stage, Warmup: *warmup, Timeout: *timeout,
+		SLOP95: *sloP95, SLOErrors: *sloErr, NoStop: *noStop, Seed: *seed}
+	if *rates != "" {
+		if cfg.Rates, err = ints(*rates); err != nil {
+			return fail("-rates: %v", err)
+		}
+	} else if cfg.Workers, err = ints(*workers); err != nil {
+		return fail("-workers: %v", err)
+	}
+	if *histPath != "" {
+		hw, err := history.Create(*histPath)
+		if err != nil {
+			return fail("%v", err)
+		}
+		defer hw.Close()
+		cfg.History = hw
+	}
+
+	fmt.Fprintf(stdout, "target=%s workload=%s mix=%s data=%dx%d run=%s stage=%v warmup=%v\n",
+		tgt.Name(), ds.Workload, mix, ds.Clinics, ds.SlotsPerClinic, ds.RunID, *stage, *warmup)
+	fmt.Fprintf(stdout, "%-5s %-12s %10s %9s %9s %9s %9s %10s %8s %s\n",
+		"stage", "load", "req/s", "p50", "p95", "p99", "holds/s", "bookings/s", "errors", "SLO")
+	cfg.Progress = func(s loadgen.StageReport) { loadgen.PrintStage(stdout, s) }
+
+	rep, err := loadgen.Run(ctx, cfg, tgt)
+	rep.Target = tgt.Name()
+	if err != nil && !errors.Is(err, context.Canceled) {
+		return fail("run: %v", err)
+	}
+	if m := rep.MaxSustainable; m != nil {
+		fmt.Fprintf(stdout, "max sustainable: %.0f req/s at %s (P95 %v, %.0f holds/s, %.0f bookings/s)\n",
+			m.Throughput, m.Label, m.All.P95.Round(time.Microsecond), m.HoldsPerSec, m.BookingsPerSec)
+	} else {
+		fmt.Fprintln(stdout, "max sustainable: none (no stage met the SLO)")
+	}
+	if rep.StopReason != "" {
+		fmt.Fprintf(stdout, "stopped: %s\n", rep.StopReason)
+	}
+	for _, w := range rep.Warnings() {
+		fmt.Fprintf(stdout, "WARNING: %s\n", w)
+	}
+	if rt, ok := tgt.(*loadgen.RaftTarget); ok {
+		st := rt.Stats()
+		fmt.Fprintf(stdout, "raft client: %d calls, %d attempts, %d redirects, %d retries\n", st.Calls, st.Attempts, st.Redirects, st.Retries)
+	}
+	if *csvPath != "" {
+		if err := writeFile(*csvPath, rep.WriteCSV); err != nil {
+			return fail("csv: %v", err)
+		}
+	}
+	if *jsonPath != "" {
+		if err := writeFile(*jsonPath, func(w io.Writer) error {
+			enc := json.NewEncoder(w)
+			enc.SetIndent("", "  ")
+			return enc.Encode(rep)
+		}); err != nil {
+			return fail("json: %v", err)
+		}
+	}
+	return 0
+}
+
+func ints(s string) ([]int, error) {
+	var out []int
+	for _, p := range strings.Split(s, ",") {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		n, err := strconv.Atoi(p)
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("bad number %q", p)
+		}
+		out = append(out, n)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("empty list")
+	}
+	return out, nil
+}
+
+func writeFile(path string, write func(io.Writer) error) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	if err := write(f); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
