@@ -77,6 +77,7 @@ type FSM struct {
 	idem     map[string]idemRecord
 	idemQ    []idemExpiry
 	now      time.Time // effective time of the last applied entry
+	policy   uint32    // PolicyX bits, changed only through the log
 	applied  uint64
 	stats    Stats
 	notify   chan struct{} // closed and replaced after every Apply
@@ -90,6 +91,7 @@ func NewFSM() *FSM {
 		byClinic: map[string][]string{},
 		active:   map[string]activeHold{},
 		idem:     map[string]idemRecord{},
+		policy:   DefaultPolicy,
 		notify:   make(chan struct{}),
 	}
 }
@@ -140,6 +142,9 @@ func (f *FSM) apply(c Command) Result {
 		return f.confirm(c)
 	case CmdRelease:
 		return f.release(c)
+	case CmdSetPolicy:
+		f.policy = c.Total
+		return Result{}
 	}
 	return Result{Code: CodeBadRequest}
 }
@@ -242,6 +247,9 @@ func (f *FSM) holdDose(p *pool, k string, c Command) Result {
 // hasLiveHold reports whether the patient has an unconfirmed, unexpired hold
 // (one active hold per patient stops bots from hoarding slots).
 func (f *FSM) hasLiveHold(patient string) bool {
+	if f.policy&PolicyOneHoldPerPatient == 0 {
+		return false
+	}
 	a, ok := f.active[patient]
 	if !ok {
 		return false
@@ -261,9 +269,9 @@ func (f *FSM) confirm(c Command) Result {
 		f.expireDoses(k, p)
 		h, ok := p.holds[c.Patient]
 		switch {
-		case ok && h.booked && h.expires.Equal(c.Expires):
+		case ok && h.booked && receiptMatches(c, h.expires):
 			return Result{} // retry of a confirm that already succeeded
-		case ok && !h.booked && h.expires.Equal(c.Expires) && f.now.Before(h.expires):
+		case ok && !h.booked && receiptMatches(c, h.expires) && f.now.Before(h.expires):
 			p.holds[c.Patient] = doseHold{expires: h.expires, booked: true}
 			f.clearActive(c.Patient, k)
 			f.stats.Confirms++
@@ -273,13 +281,13 @@ func (f *FSM) confirm(c Command) Result {
 	}
 	s, ok := f.slots[k]
 	if !ok {
-		return Result{Code: CodeNotFound}
+		return Result{Code: CodeHoldExpired} // interface: Confirm/Release return nil or ErrHoldExpired
 	}
 	switch {
-	case s.Status == slotstore.StatusBooked && s.HeldBy == c.Patient && s.bookedHold.Equal(c.Expires):
+	case s.Status == slotstore.StatusBooked && s.HeldBy == c.Patient && receiptMatches(c, s.bookedHold):
 		return Result{} // retry of a confirm that already succeeded
 	case s.Status == slotstore.StatusHeld && s.HeldBy == c.Patient &&
-		s.HoldUntil.Equal(c.Expires) && f.now.Before(s.HoldUntil):
+		receiptMatches(c, s.HoldUntil) && f.now.Before(s.HoldUntil):
 		// The ExpiresAt match is a fencing check: a receipt from an OLDER hold
 		// by the same patient on the same slot cannot confirm the newer one.
 		s.Status, s.bookedHold, s.HoldUntil = slotstore.StatusBooked, s.HoldUntil, time.Time{}
@@ -296,7 +304,7 @@ func (f *FSM) release(c Command) Result {
 	if p, ok := f.pools[k]; ok {
 		f.expireDoses(k, p)
 		h, ok := p.holds[c.Patient]
-		if ok && !h.booked && h.expires.Equal(c.Expires) && f.now.Before(h.expires) {
+		if ok && !h.booked && receiptMatches(c, h.expires) && f.now.Before(h.expires) {
 			delete(p.holds, c.Patient)
 			p.remaining++
 			f.clearActive(c.Patient, k)
@@ -307,10 +315,10 @@ func (f *FSM) release(c Command) Result {
 	}
 	s, ok := f.slots[k]
 	if !ok {
-		return Result{Code: CodeNotFound}
+		return Result{Code: CodeHoldExpired} // interface: Confirm/Release return nil or ErrHoldExpired
 	}
 	if s.Status == slotstore.StatusHeld && s.HeldBy == c.Patient &&
-		s.HoldUntil.Equal(c.Expires) && f.now.Before(s.HoldUntil) {
+		receiptMatches(c, s.HoldUntil) && f.now.Before(s.HoldUntil) {
 		s.Status, s.HeldBy, s.HoldUntil = slotstore.StatusOpen, "", time.Time{}
 		f.clearActive(c.Patient, k)
 		f.stats.Releases++
@@ -318,6 +326,13 @@ func (f *FSM) release(c Command) Result {
 	}
 	f.expireSlot(k, s)
 	return Result{Code: CodeHoldExpired}
+}
+
+// receiptMatches is the fencing check: a receipt that carries ExpiresAt must
+// name exactly this hold. Receipts without it (the booking API does not require
+// clients to send it back) match any hold of the same patient.
+func receiptMatches(c Command, holdExpires time.Time) bool {
+	return c.Expires.IsZero() || holdExpires.Equal(c.Expires)
 }
 
 func (f *FSM) clearActive(patient, k string) {
@@ -399,7 +414,7 @@ func (f *FSM) WaitApplied(ctx context.Context, index uint64) error {
 func (f *FSM) ListOpen(clinic, apptType string, now time.Time) []slotstore.Slot {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	var out []slotstore.Slot
+	out := []slotstore.Slot{} // never nil, so the API returns [] like the other stores
 	for _, k := range f.byClinic[clinic] {
 		if s, ok := f.slots[k]; ok {
 			if s.Type != apptType {
@@ -468,6 +483,7 @@ type Dump struct {
 	Now          time.Time
 	Slots        []SlotDump
 	Pools        []PoolDump
+	Policy       uint32
 	ActiveHolds  int
 	IdemRecords  int
 	Stats        Stats
@@ -478,7 +494,7 @@ type Dump struct {
 func (f *FSM) Export() Dump {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	d := Dump{AppliedIndex: f.applied, Now: f.now, ActiveHolds: len(f.active), IdemRecords: len(f.idem), Stats: f.stats}
+	d := Dump{AppliedIndex: f.applied, Now: f.now, Policy: f.policy, ActiveHolds: len(f.active), IdemRecords: len(f.idem), Stats: f.stats}
 	for _, s := range f.slots {
 		d.Slots = append(d.Slots, SlotDump{Clinic: s.ClinicID, ID: s.SlotID, Type: s.Type,
 			Status: string(s.Status), HeldBy: s.HeldBy, HoldUntil: s.HoldUntil})

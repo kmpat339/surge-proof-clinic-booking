@@ -355,3 +355,70 @@ func TestCodesMapToSlotstoreErrors(t *testing.T) {
 		t.Fatal("OK should map to nil")
 	}
 }
+
+// The one-hold rule is a replicated policy: turning it off (as E6 does to
+// match the DynamoDB store) lets a patient hold several slots at once.
+func TestPolicyOneHoldPerPatientOff(t *testing.T) {
+	h := newHarness(t)
+	h.one(t0, seedSlot("c1", "s1"))
+	h.one(t0, seedSlot("c1", "s2"))
+	h.one(t0, Command{Type: CmdSetPolicy, Total: 0})
+	if r := h.one(t0, hold("c1", "s1", "alice", "1")); r.Code != OK {
+		t.Fatalf("first hold: %+v", r)
+	}
+	if r := h.one(t0, hold("c1", "s2", "alice", "2")); r.Code != OK {
+		t.Fatalf("second hold with the rule off: %+v", r)
+	}
+	if got := h.f.Export().Policy; got != 0 {
+		t.Fatalf("policy = %d", got)
+	}
+	h.one(t0, Command{Type: CmdSetPolicy, Total: DefaultPolicy})
+	h.one(t0, seedSlot("c1", "s3"))
+	if r := h.one(t0, hold("c1", "s3", "alice", "3")); r.Code != CodePatientHasHold {
+		t.Fatalf("third hold with the rule back on: %+v", r)
+	}
+}
+
+// The booking API may send a receipt without expires_at: it then matches any
+// live hold of that patient. When expires_at IS sent, fencing still applies.
+func TestReceiptWithoutExpires(t *testing.T) {
+	h := newHarness(t)
+	h.one(t0, seedSlot("c1", "s"))
+	h.one(t0, Command{Type: CmdSeedPool, Clinic: "c1", ID: "pool", ApptTyp: "covid", Total: 3})
+	h.one(t0, Command{Type: CmdSetPolicy, Total: 0})
+	a := h.one(t0, hold("c1", "s", "alice", "1")).Hold
+	d := h.one(t0, hold("c1", "pool", "alice", "2")).Hold
+	a.ExpiresAt, d.ExpiresAt = time.Time{}, time.Time{}
+	if r := h.one(t0.Add(time.Minute), confirm(a)); r.Code != OK {
+		t.Fatalf("slot confirm without expires_at: %+v", r)
+	}
+	if r := h.one(t0.Add(time.Minute), confirm(a)); r.Code != OK {
+		t.Fatalf("slot confirm retry without expires_at: %+v", r)
+	}
+	if r := h.one(t0.Add(time.Minute), release(d)); r.Code != OK {
+		t.Fatalf("dose release without expires_at: %+v", r)
+	}
+	stale := slotstore.Hold{ClinicID: "c1", SlotID: "s", PatientID: "alice", ExpiresAt: t0.Add(time.Hour)}
+	if r := h.one(t0.Add(time.Minute), confirm(stale)); r.Code != CodeHoldExpired {
+		t.Fatalf("receipt naming a different hold was accepted: %+v", r)
+	}
+}
+
+// Same contract as the other stores: Confirm/Release on an unknown slot report
+// ErrHoldExpired; ListOpen returns an empty (non-nil) list.
+func TestUnknownSlotAndEmptyList(t *testing.T) {
+	h := newHarness(t)
+	ghost := slotstore.Hold{ClinicID: "c1", SlotID: "nope", PatientID: "alice"}
+	if r := h.one(t0, confirm(ghost)); r.Code != CodeHoldExpired {
+		t.Fatalf("confirm unknown slot: %+v", r)
+	}
+	if r := h.one(t0, release(ghost)); r.Code != CodeHoldExpired {
+		t.Fatalf("release unknown slot: %+v", r)
+	}
+	if r := h.one(t0, hold("c1", "nope", "alice", "1")); r.Code != CodeNotFound {
+		t.Fatalf("hold unknown slot: %+v", r)
+	}
+	if l := h.f.ListOpen("c1", "covid", t0); l == nil || len(l) != 0 {
+		t.Fatalf("ListOpen on an empty clinic = %#v, want empty non-nil", l)
+	}
+}

@@ -21,11 +21,22 @@ import (
 type CmdType uint8
 
 const (
-	CmdSeedSlot CmdType = iota + 1 // create a one-of-a-kind slot
-	CmdSeedPool                    // create a dose pool with N doses
-	CmdHold                        // hold a slot, or one dose if the ID is a pool
-	CmdConfirm                     // turn a live hold into a booking
-	CmdRelease                     // give a held slot or dose back early
+	CmdSeedSlot  CmdType = iota + 1 // create a one-of-a-kind slot
+	CmdSeedPool                     // create a dose pool with N doses
+	CmdHold                         // hold a slot, or one dose if the ID is a pool
+	CmdConfirm                      // turn a live hold into a booking
+	CmdRelease                      // give a held slot or dose back early
+	CmdSetPolicy                    // change a store-wide rule (replicated, so every node applies it at the same point)
+)
+
+// Policy bits for CmdSetPolicy (carried in Command.Total).
+const (
+	// PolicyOneHoldPerPatient: a patient may have only one unconfirmed hold at a
+	// time. On by default (proposal §5.1). The DynamoDB store does not enforce it
+	// yet, so E6 turns it off for a like-for-like comparison.
+	PolicyOneHoldPerPatient uint32 = 1 << 0
+
+	DefaultPolicy = PolicyOneHoldPerPatient
 )
 
 // Command is one client request inside a log entry.
@@ -38,8 +49,8 @@ type Command struct {
 	IdemKey string    // Hold only
 	ApptTyp string    // seeds only
 	Start   time.Time // seeds only
-	Total   uint32    // SeedPool only
-	Expires time.Time // Confirm/Release: ExpiresAt from the hold receipt (acts as a fencing token)
+	Total   uint32    // SeedPool: number of doses; SetPolicy: policy bits
+	Expires time.Time // Confirm/Release: ExpiresAt from the hold receipt; checked only if set (fencing)
 }
 
 // Code is the outcome of applying a command.
