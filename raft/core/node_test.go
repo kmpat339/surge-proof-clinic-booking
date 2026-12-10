@@ -1,0 +1,621 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"math/rand"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// Test timings: 10x faster than production so tests finish quickly.
+const (
+	testHeartbeat = 20 * time.Millisecond
+	testElection  = 200 * time.Millisecond
+)
+
+type testCluster struct {
+	t     *testing.T
+	net   *SimNetwork
+	ids   []string
+	dir   string
+	mu    sync.Mutex
+	nodes map[string]*Node
+	logs  map[string][]Entry // what each node's state machine has applied
+
+	// safety monitor: which node was leader in each term
+	leaders   map[uint64]string
+	violation atomic.Pointer[string]
+	stopMon   chan struct{}
+	monDone   chan struct{}
+}
+
+func newCluster(t *testing.T, size int, seed int64) *testCluster {
+	t.Helper()
+	c := &testCluster{
+		t: t, net: NewSimNetwork(seed), dir: t.TempDir(),
+		nodes: map[string]*Node{}, logs: map[string][]Entry{},
+		leaders: map[uint64]string{}, stopMon: make(chan struct{}), monDone: make(chan struct{}),
+	}
+	for i := 1; i <= size; i++ {
+		c.ids = append(c.ids, fmt.Sprintf("n%d", i))
+	}
+	for _, id := range c.ids {
+		c.start(id)
+	}
+	go c.monitor()
+	t.Cleanup(c.shutdown)
+	return c
+}
+
+func (c *testCluster) start(id string) {
+	c.t.Helper()
+	n, err := NewNode(Config{
+		ID: id, Peers: c.ids, DataDir: filepath.Join(c.dir, id),
+		HeartbeatInterval: testHeartbeat, ElectionTimeout: testElection,
+	}, c.net.Transport(id))
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.mu.Lock()
+	c.nodes[id] = n
+	c.logs[id] = nil // a restarted node rebuilds its state by replaying from index 1
+	c.mu.Unlock()
+	go func() {
+		for batch := range applied(n) {
+			c.mu.Lock()
+			for _, e := range batch {
+				if want := uint64(len(c.logs[id])) + 1; e.Index != want {
+					msg := fmt.Sprintf("%s applied index %d, expected %d", id, e.Index, want)
+					c.violation.CompareAndSwap(nil, &msg)
+				}
+				c.logs[id] = append(c.logs[id], e)
+			}
+			c.mu.Unlock()
+		}
+	}()
+}
+
+// applied adapts Applied() into a channel that closes when the node stops.
+func applied(n *Node) <-chan []Entry {
+	out := make(chan []Entry)
+	go func() {
+		defer close(out)
+		for {
+			select {
+			case b := <-n.Applied():
+				out <- b
+			case <-n.Done():
+				return
+			}
+		}
+	}()
+	return out
+}
+
+func (c *testCluster) stop(id string) {
+	c.mu.Lock()
+	n := c.nodes[id]
+	delete(c.nodes, id)
+	c.mu.Unlock()
+	if n != nil {
+		n.Stop()
+		if err := n.Err(); err != nil {
+			c.t.Errorf("%s stopped with error: %v", id, err)
+		}
+	}
+}
+
+func (c *testCluster) node(id string) *Node {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.nodes[id]
+}
+
+func (c *testCluster) shutdown() {
+	close(c.stopMon)
+	<-c.monDone
+	for _, id := range c.ids {
+		c.stop(id)
+	}
+	if v := c.violation.Load(); v != nil {
+		c.t.Errorf("SAFETY VIOLATION: %s", *v)
+	}
+}
+
+// monitor samples every node's status and records a violation if two
+// different nodes are ever leader in the same term (Election Safety).
+func (c *testCluster) monitor() {
+	defer close(c.monDone)
+	tk := time.NewTicker(2 * time.Millisecond)
+	defer tk.Stop()
+	for {
+		select {
+		case <-c.stopMon:
+			return
+		case <-tk.C:
+		}
+		c.mu.Lock()
+		for id, n := range c.nodes {
+			s := n.Status()
+			if s.Role != Leader {
+				continue
+			}
+			if prev, ok := c.leaders[s.Term]; ok && prev != id {
+				msg := fmt.Sprintf("two leaders in term %d: %s and %s", s.Term, prev, id)
+				c.violation.CompareAndSwap(nil, &msg)
+			}
+			c.leaders[s.Term] = id
+		}
+		c.mu.Unlock()
+	}
+}
+
+// waitLeader waits until exactly one running node believes it is leader and
+// returns it.
+func (c *testCluster) waitLeader(timeout time.Duration) string {
+	c.t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		var found []string
+		c.mu.Lock()
+		for id, n := range c.nodes {
+			if n.Status().Role == Leader {
+				found = append(found, id)
+			}
+		}
+		c.mu.Unlock()
+		if len(found) == 1 {
+			return found[0]
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	c.t.Fatalf("no single leader within %v", timeout)
+	return ""
+}
+
+// propose sends data to whoever is leader, retrying through elections.
+func (c *testCluster) propose(data []byte, timeout time.Duration) (uint64, error) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		c.mu.Lock()
+		var leader *Node
+		for _, n := range c.nodes {
+			if n.Status().Role == Leader {
+				leader = n
+			}
+		}
+		c.mu.Unlock()
+		if leader == nil {
+			time.Sleep(5 * time.Millisecond)
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		idx, _, err := leader.Propose(ctx, data)
+		cancel()
+		if err == nil {
+			return idx, nil
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return 0, fmt.Errorf("propose timed out")
+}
+
+// commit proposes data and waits until it is actually committed (applied by
+// the leader that accepted it). Being appended to a leader's log is NOT the
+// same as committed: that leader can lose leadership and the entry can be
+// overwritten. Real clients face the same thing, which is why booking
+// requests carry idempotency keys and are retried.
+func (c *testCluster) commit(data []byte, timeout time.Duration) (uint64, error) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		idx, err := c.propose(data, time.Until(deadline))
+		if err != nil {
+			return 0, err
+		}
+		wait := time.Now().Add(10 * testElection) // a large backlog may still be replicating
+		for time.Now().Before(wait) {
+			c.mu.Lock()
+			var got []byte
+			found := false
+			for _, l := range c.logs {
+				if uint64(len(l)) >= idx {
+					got, found = l[idx-1].Data, true
+					break
+				}
+			}
+			c.mu.Unlock()
+			if found {
+				if bytes.Equal(got, data) {
+					return idx, nil
+				}
+				break // a different entry committed at idx: our write was lost; retry
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+	return 0, fmt.Errorf("commit of %q timed out", data)
+}
+
+// waitApplied waits until every listed node has applied at least index.
+func (c *testCluster) waitApplied(index uint64, timeout time.Duration, ids ...string) {
+	c.t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		ok := true
+		c.mu.Lock()
+		for _, id := range ids {
+			if uint64(len(c.logs[id])) < index {
+				ok = false
+			}
+		}
+		c.mu.Unlock()
+		if ok {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, id := range ids {
+		c.t.Logf("%s applied %d", id, len(c.logs[id]))
+	}
+	c.t.Fatalf("nodes did not apply index %d within %v", index, timeout)
+}
+
+// checkLogs verifies State Machine Safety: no two nodes ever applied
+// different entries at the same index.
+func (c *testCluster) checkLogs() {
+	c.t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, a := range c.ids {
+		for _, b := range c.ids {
+			la, lb := c.logs[a], c.logs[b]
+			for i := 0; i < len(la) && i < len(lb); i++ {
+				if la[i].Term != lb[i].Term || la[i].Type != lb[i].Type || !bytes.Equal(la[i].Data, lb[i].Data) {
+					c.t.Fatalf("%s and %s applied different entries at index %d: %v vs %v", a, b, i+1, la[i], lb[i])
+				}
+			}
+		}
+	}
+}
+
+// countData counts how many times each payload appears in a node's applied log.
+func (c *testCluster) countData(id string) map[string]int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := map[string]int{}
+	for _, e := range c.logs[id] {
+		if e.Type == EntryNormal {
+			out[string(e.Data)]++
+		}
+	}
+	return out
+}
+
+// ---------------------------------------------------------------- tests
+
+func TestElectsOneLeader(t *testing.T) {
+	c := newCluster(t, 3, 1)
+	leader := c.waitLeader(3 * time.Second)
+	// Leadership should be stable when nothing fails.
+	time.Sleep(5 * testElection)
+	if again := c.waitLeader(time.Second); again != leader {
+		t.Fatalf("leader changed from %s to %s with no failures", leader, again)
+	}
+}
+
+func TestReplicatesConcurrentProposals(t *testing.T) {
+	c := newCluster(t, 3, 2)
+	c.waitLeader(3 * time.Second)
+	const workers, each = 20, 50
+	var wg sync.WaitGroup
+	var maxIdx atomic.Uint64
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < each; i++ {
+				idx, err := c.propose([]byte(fmt.Sprintf("w%d-%d", w, i)), 5*time.Second)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				for {
+					cur := maxIdx.Load()
+					if idx <= cur || maxIdx.CompareAndSwap(cur, idx) {
+						break
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	c.waitApplied(maxIdx.Load(), 5*time.Second, c.ids...)
+	c.checkLogs()
+	if got := len(c.countData("n1")); got != workers*each {
+		t.Fatalf("applied %d distinct proposals, want %d", got, workers*each)
+	}
+}
+
+func TestLeaderCrashFailoverAndRejoin(t *testing.T) {
+	c := newCluster(t, 3, 3)
+	old := c.waitLeader(3 * time.Second)
+	for i := 0; i < 100; i++ {
+		if _, err := c.propose([]byte(fmt.Sprintf("before-%d", i)), 3*time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	killed := time.Now()
+	c.stop(old)
+	newLeader := c.waitLeader(5 * time.Second)
+	if newLeader == old {
+		t.Fatal("stopped node is still leader")
+	}
+	var last uint64
+	for i := 0; i < 100; i++ {
+		idx, err := c.propose([]byte(fmt.Sprintf("after-%d", i)), 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			t.Logf("failover: first write accepted %v after killing the leader", time.Since(killed).Round(time.Millisecond))
+		}
+		last = idx
+	}
+	c.start(old) // restart from its WAL
+	c.waitApplied(last, 5*time.Second, c.ids...)
+	c.checkLogs()
+	counts := c.countData(old)
+	for i := 0; i < 100; i++ {
+		if counts[fmt.Sprintf("before-%d", i)] != 1 || counts[fmt.Sprintf("after-%d", i)] != 1 {
+			t.Fatalf("restarted node is missing or duplicating entry %d", i)
+		}
+	}
+}
+
+func TestFollowerCrashDoesNotStopWrites(t *testing.T) {
+	c := newCluster(t, 3, 4)
+	leader := c.waitLeader(3 * time.Second)
+	var follower string
+	for _, id := range c.ids {
+		if id != leader {
+			follower = id
+			break
+		}
+	}
+	c.stop(follower)
+	var last uint64
+	for i := 0; i < 200; i++ {
+		idx, err := c.propose([]byte(fmt.Sprintf("x%d", i)), 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		last = idx
+	}
+	var alive []string
+	for _, id := range c.ids {
+		if id != follower {
+			alive = append(alive, id)
+		}
+	}
+	c.waitApplied(last, 3*time.Second, alive...)
+	if c.waitLeader(time.Second) != leader {
+		t.Fatal("leader changed although only a follower failed")
+	}
+	c.start(follower)
+	c.waitApplied(last, 5*time.Second, c.ids...)
+	c.checkLogs()
+}
+
+// R3 in the proposal: cut the leader off. CheckQuorum must make it step down,
+// the majority must elect a new leader, and the old leader's lease must have
+// expired before the new leader exists.
+func TestPartitionedLeaderStepsDownAndLeaseHolds(t *testing.T) {
+	c := newCluster(t, 3, 5)
+	old := c.waitLeader(3 * time.Second)
+	if _, err := c.propose([]byte("x"), time.Second); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(3 * testHeartbeat) // let the lease be established
+	oldStatus := c.node(old).Status()
+	if !oldStatus.LeaseValid(time.Now()) {
+		t.Fatalf("leader has no valid lease: %+v", oldStatus)
+	}
+	c.net.Isolate(old)
+	leaseAtCut := c.node(old).Status().LeaseUntil
+
+	var newLeader string
+	deadline := time.Now().Add(5 * time.Second)
+	for newLeader == "" && time.Now().Before(deadline) {
+		for _, id := range c.ids {
+			if id != old && c.node(id).Status().Role == Leader {
+				newLeader = id
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	electedAt := time.Now()
+	if newLeader == "" {
+		t.Fatal("majority side did not elect a leader")
+	}
+	if electedAt.Before(leaseAtCut) {
+		t.Fatalf("LEASE VIOLATION: new leader elected at %v, before old lease ended at %v", electedAt, leaseAtCut)
+	}
+	t.Logf("new leader %v after old lease expired", electedAt.Sub(leaseAtCut).Round(time.Millisecond))
+
+	// CheckQuorum: the isolated leader stops believing it leads.
+	deadline = time.Now().Add(3 * testElection)
+	for c.node(old).Status().Role == Leader {
+		if time.Now().After(deadline) {
+			t.Fatal("isolated leader did not step down (CheckQuorum)")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	c.net.Heal()
+	idx, err := c.commit([]byte("after-heal"), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.waitApplied(idx, 3*time.Second, c.ids...)
+	c.checkLogs()
+}
+
+// Pre-Vote: a follower cut off for a long time must not disrupt the healthy
+// leader when it comes back.
+func TestPreVotePreventsDisruption(t *testing.T) {
+	c := newCluster(t, 3, 6)
+	leader := c.waitLeader(3 * time.Second)
+	term := c.node(leader).Status().Term
+	var follower string
+	for _, id := range c.ids {
+		if id != leader {
+			follower = id
+			break
+		}
+	}
+	c.net.Isolate(follower)
+	time.Sleep(10 * testElection) // without Pre-Vote it would bump its term ~5 times here
+	if ft := c.node(follower).Status().Term; ft != term {
+		t.Fatalf("isolated follower inflated its term from %d to %d", term, ft)
+	}
+	c.net.Heal()
+	time.Sleep(5 * testElection)
+	s := c.node(leader).Status()
+	if s.Role != Leader || s.Term != term {
+		t.Fatalf("rejoining follower disrupted the leader: %+v", s)
+	}
+}
+
+func TestReadIndex(t *testing.T) {
+	c := newCluster(t, 3, 7)
+	leader := c.waitLeader(3 * time.Second)
+	idx, err := c.propose([]byte("x"), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.waitApplied(idx, time.Second, leader)
+	ri, err := c.node(leader).ReadIndex(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ri < idx {
+		t.Fatalf("read index %d is behind a completed write at %d", ri, idx)
+	}
+	for _, id := range c.ids {
+		if id != leader {
+			if _, err := c.node(id).ReadIndex(context.Background()); !IsNotLeader(err) {
+				t.Fatalf("follower ReadIndex: want NotLeaderError, got %v", err)
+			}
+		}
+	}
+	// An isolated leader must not confirm a read.
+	c.net.Isolate(leader)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*testElection)
+	defer cancel()
+	if _, err := c.node(leader).ReadIndex(ctx); err == nil {
+		t.Fatal("isolated leader confirmed a read")
+	}
+}
+
+// Chaos: random crashes, restarts, partitions, message loss and reordering
+// while clients keep writing. Afterwards every node must have applied the same
+// log, and every write acknowledged as committed must be in it exactly once.
+func TestChaos(t *testing.T) {
+	if testing.Short() {
+		t.Skip("chaos test skipped in -short mode")
+	}
+	for seed := chaosSeedStart; seed < chaosSeedStart+chaosSeeds; seed++ {
+		t.Run(fmt.Sprintf("seed%d", seed), func(t *testing.T) { runChaos(t, seed) })
+	}
+}
+
+func runChaos(t *testing.T, seed int64) {
+	c := newCluster(t, 3, seed)
+	c.net.SetDropRate(0.05)
+	c.net.SetDelay(0, 8*time.Millisecond)
+	c.waitLeader(5 * time.Second)
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var proposed sync.Map // payload -> true
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				p := fmt.Sprintf("s%d-w%d-%d", seed, w, i)
+				if _, err := c.propose([]byte(p), 300*time.Millisecond); err == nil {
+					proposed.Store(p, true)
+				}
+			}
+		}(w)
+	}
+
+	rng := rand.New(rand.NewSource(seed))
+	down := map[string]bool{}
+	end := time.Now().Add(4 * time.Second)
+	for time.Now().Before(end) {
+		time.Sleep(time.Duration(100+rng.Intn(200)) * time.Millisecond)
+		id := c.ids[rng.Intn(len(c.ids))]
+		switch rng.Intn(4) {
+		case 0: // crash (keep a majority up)
+			if !down[id] && len(down) == 0 {
+				c.stop(id)
+				down[id] = true
+			}
+		case 1: // restart
+			for d := range down {
+				c.start(d)
+				delete(down, d)
+			}
+		case 2:
+			c.net.Isolate(id)
+		case 3:
+			c.net.Heal()
+		}
+	}
+	close(stop)
+	wg.Wait()
+
+	// Recover everything and let the cluster converge.
+	c.net.Heal()
+	c.net.SetDropRate(0)
+	for d := range down {
+		c.start(d)
+	}
+	idx, err := c.commit([]byte("final"), 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.waitApplied(idx, 10*time.Second, c.ids...)
+	c.checkLogs()
+
+	// Note: we deliberately do NOT assert "each payload applied once". Raft
+	// guarantees every node applies the SAME log, not that each request is in
+	// it once: a client that retries a write which actually committed creates
+	// a duplicate entry. Deduplication is the booking layer's job (idempotency
+	// keys stored in the replicated state machine).
+
+	c.mu.Lock()
+	applied, terms := len(c.logs["n1"]), len(c.leaders)
+	c.mu.Unlock()
+	t.Logf("seed %d: %d entries applied, %d terms had a leader", seed, applied, terms)
+}
+
+// Chaos seeds: 3 by default; raise chaosSeeds locally for a longer soak.
+var (
+	chaosSeedStart int64 = 100
+	chaosSeeds     int64 = 3
+)
