@@ -200,45 +200,142 @@ func TestSubmitLeaderAndFollower(t *testing.T) {
 	c.converge(3 * time.Second)
 }
 
-// 1,000 patients click the same slot at once. Exactly one wins, and batching
-// packs the requests into far fewer log entries than requests.
+// 1,000 patients click the same slot at once. Exactly one wins. With the fast
+// path, losers wait for the winner's commit and are then rejected from
+// committed state, so the log holds about one entry instead of hundreds.
 func TestThousandPatientsOneSlot(t *testing.T) {
+	for _, fast := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fastpath=%v", fast), func(t *testing.T) {
+			c := newCluster(t, Config{DisableFastPath: !fast})
+			l := c.leader(3 * time.Second)
+			if _, err := l.Submit(context.Background(), seedSlot("c1", "10:30")); err != nil {
+				t.Fatal(err)
+			}
+			waitLease(t, l)
+			before := l.Node().Status().LastIndex
+			const patients = 1000
+			var wins, taken atomic.Int64
+			var wg sync.WaitGroup
+			for i := 0; i < patients; i++ {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					res, err := l.Submit(context.Background(), holdCmd("c1", "10:30", fmt.Sprintf("p%d", i), "k"))
+					switch {
+					case err != nil:
+						t.Error(err)
+					case res.Code == booking.OK:
+						wins.Add(1)
+					case res.Code == booking.CodeSlotTaken:
+						taken.Add(1)
+					}
+				}(i)
+			}
+			wg.Wait()
+			if wins.Load() != 1 || taken.Load() != patients-1 {
+				t.Fatalf("wins=%d taken=%d", wins.Load(), taken.Load())
+			}
+			entries := l.Node().Status().LastIndex - before
+			st := l.Stats()
+			t.Logf("%d requests -> %d log entries, %d commands logged, %d fast rejections",
+				patients, entries, st.Commands-1, st.FastRejects)
+			if fast && entries > 3 {
+				t.Fatalf("fast path on, but %d log entries were written", entries)
+			}
+			if !fast && entries >= patients/2 {
+				t.Fatalf("batching is not working: %d entries for %d requests", entries, patients)
+			}
+			c.converge(3 * time.Second)
+		})
+	}
+}
+
+// Once a slot is taken, later holds are answered by the leader alone: the log
+// does not grow at all.
+func TestFastPathRejectsWithoutTouchingLog(t *testing.T) {
 	c := newCluster(t, Config{})
 	l := c.leader(3 * time.Second)
-	if _, err := l.Submit(context.Background(), seedSlot("c1", "10:30")); err != nil {
+	for _, cmd := range []booking.Command{seedSlot("c1", "s"), holdCmd("c1", "s", "winner", "k")} {
+		if _, err := l.Submit(context.Background(), cmd); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitLease(t, l)
+	before := l.Node().Status().LastIndex
+	for i := 0; i < 500; i++ {
+		res, err := l.Submit(context.Background(), holdCmd("c1", "s", fmt.Sprintf("p%d", i), "k"))
+		if err != nil || res.Code != booking.CodeSlotTaken {
+			t.Fatalf("hold %d: %+v %v", i, res, err)
+		}
+	}
+	// The winner retries (lost reply): answered from its idempotency record.
+	res, err := l.Submit(context.Background(), holdCmd("c1", "s", "winner", "k"))
+	if err != nil || res.Code != booking.OK {
+		t.Fatalf("winner retry: %+v %v", res, err)
+	}
+	if after := l.Node().Status().LastIndex; after != before {
+		t.Fatalf("log grew from %d to %d", before, after)
+	}
+	if st := l.Stats(); st.FastRejects != 500 || st.FastReplays != 1 {
+		t.Fatalf("stats: %+v", st)
+	}
+}
+
+// Lease safety for the fast path. Alice holds a slot. The leader is cut off; a
+// new leader is elected and Alice releases the slot there. The old leader still
+// has "held by Alice" in its state, but its lease has expired, so it must NOT
+// answer "slot taken" from that stale state.
+func TestFastPathNeedsLease(t *testing.T) {
+	c := newCluster(t, Config{})
+	old := c.leader(3 * time.Second)
+	if _, err := old.Submit(context.Background(), seedSlot("c1", "s")); err != nil {
 		t.Fatal(err)
 	}
-	before := l.Node().Status().LastIndex
-	const patients = 1000
-	var wins, taken atomic.Int64
-	var wg sync.WaitGroup
-	for i := 0; i < patients; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			res, err := l.Submit(context.Background(), holdCmd("c1", "10:30", fmt.Sprintf("p%d", i), "k"))
-			switch {
-			case err != nil:
-				t.Error(err)
-			case res.Code == booking.OK:
-				wins.Add(1)
-			case res.Code == booking.CodeSlotTaken:
-				taken.Add(1)
+	alice, err := old.Submit(context.Background(), holdCmd("c1", "s", "alice", "k"))
+	if err != nil || alice.Code != booking.OK {
+		t.Fatalf("alice: %+v %v", alice, err)
+	}
+	oldID := old.Node().Status().ID
+	c.net.Isolate(oldID)
+
+	var newL *Replica
+	deadline := time.Now().Add(5 * time.Second)
+	for newL == nil && time.Now().Before(deadline) {
+		for id, r := range c.reps {
+			if id != oldID && r.Node().Status().Role == core.Leader {
+				newL = r
 			}
-		}(i)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	wg.Wait()
-	if wins.Load() != 1 || taken.Load() != patients-1 {
-		t.Fatalf("wins=%d taken=%d", wins.Load(), taken.Load())
+	if newL == nil {
+		t.Fatal("no new leader")
 	}
-	entries := l.Node().Status().LastIndex - before
-	t.Logf("%d requests -> %d log entries (avg %.0f per entry)", patients, entries, float64(patients)/float64(entries))
-	if entries >= patients/2 {
-		t.Fatalf("batching is not working: %d entries for %d requests", entries, patients)
+	rel := booking.Command{Type: booking.CmdRelease, Clinic: "c1", ID: "s", Patient: "alice", Expires: alice.Hold.ExpiresAt}
+	if res, err := newL.Submit(context.Background(), rel); err != nil || res.Code != booking.OK {
+		t.Fatalf("release on new leader: %+v %v", res, err)
 	}
-	d := c.converge(3 * time.Second)
-	if d.Slots[0].Status != string(slotstore.StatusHeld) {
-		t.Fatalf("slot state: %+v", d.Slots[0])
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	res, err := old.Submit(ctx, holdCmd("c1", "s", "bob", "k"))
+	if err == nil && res.Code == booking.CodeSlotTaken {
+		t.Fatal("STALE READ: cut-off leader answered 'slot taken' after the slot was released elsewhere")
+	}
+	if err == nil {
+		t.Fatalf("cut-off leader answered %+v; it should not answer at all", res)
+	}
+	c.net.Heal()
+}
+
+func waitLease(t *testing.T, r *Replica) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !r.Node().Status().LeaseValid(time.Now()) {
+		if time.Now().After(deadline) {
+			t.Fatal("leader never got a lease")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

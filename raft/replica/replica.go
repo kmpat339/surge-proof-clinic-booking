@@ -17,6 +17,13 @@
 //	  - watcher: if this node stops being leader, fails waiting requests with a
 //	    retryable error. Their entries may or may not commit later; the caller
 //	    retries with the same idempotency key and gets the real outcome.
+//
+// Fast path (fastpath.go): before a Hold enters the log, the leader checks
+// whether committed state already decides it (a retry of a committed request,
+// a booked or held slot, an empty dose pool). Those answers need no consensus.
+// In a rush where thousands of patients want one slot, only the winner's hold
+// is written to the log; DynamoDB, by contrast, pays a full replicated write
+// attempt for every loser.
 package replica
 
 import (
@@ -60,6 +67,9 @@ type Config struct {
 	MaxInflightBatches int
 	// Clock is the leader's clock for timestamps (tests may fake it).
 	Clock func() time.Time
+	// DisableFastPath sends every request through the log. E6 runs with it on
+	// and off to measure how much of the result comes from the fast path.
+	DisableFastPath bool
 }
 
 func (c Config) withDefaults() Config {
@@ -94,6 +104,9 @@ type batch struct {
 // BatchStats are counters for metrics and the E6 report.
 type BatchStats struct {
 	Batches, Commands uint64 // proposed by this node while leader
+	FastRejects       uint64 // holds rejected from committed state, no log entry
+	FastReplays       uint64 // retries answered from a committed idempotency record
+	Waits             uint64 // times a request waited for a conflicting in-flight hold
 }
 
 // Replica is one server of the Raft slot store.
@@ -105,16 +118,19 @@ type Replica struct {
 	reqC  chan *request
 	slots chan struct{} // semaphore: one token per in-flight batch
 
-	mu      sync.Mutex
-	waiters map[uint64]*request // ReqID -> caller waiting for its result
-	pending []batch             // proposed, not yet applied, in index order
-	applied uint64
+	mu       sync.Mutex
+	waiters  map[uint64]*request // ReqID -> caller waiting for its result
+	pending  []batch             // proposed, not yet applied, in index order
+	applied  uint64
+	inflight map[string]*inflight // fast path: holds in the log but not applied yet
+	reqKeys  map[uint64][]string  // ReqID -> its inflight keys
 
 	idPrefix uint64
 	idSeq    atomic.Uint64
 
-	batches, commands atomic.Uint64
-	applyErr          atomic.Pointer[error]
+	batches, commands               atomic.Uint64
+	fastRejects, fastReplays, waits atomic.Uint64
+	applyErr                        atomic.Pointer[error]
 
 	stopC chan struct{}
 	wg    sync.WaitGroup
@@ -125,12 +141,14 @@ type Replica struct {
 func New(node *core.Node, fsm *booking.FSM, cfg Config) *Replica {
 	cfg = cfg.withDefaults()
 	r := &Replica{
-		node:    node,
-		fsm:     fsm,
-		cfg:     cfg,
-		reqC:    make(chan *request, 65536),
-		slots:   make(chan struct{}, cfg.MaxInflightBatches),
-		waiters: make(map[uint64]*request),
+		node:     node,
+		fsm:      fsm,
+		cfg:      cfg,
+		reqC:     make(chan *request, 65536),
+		slots:    make(chan struct{}, cfg.MaxInflightBatches),
+		waiters:  make(map[uint64]*request),
+		inflight: make(map[string]*inflight),
+		reqKeys:  make(map[uint64][]string),
 		// Request IDs must be unique across every leader that ever proposes,
 		// so the top 24 bits are random per process.
 		idPrefix: uint64(rand.New(rand.NewSource(time.Now().UnixNano())).Int63n(1<<24)) << 40,
@@ -151,7 +169,8 @@ func (r *Replica) FSM() *booking.FSM { return r.fsm }
 
 // Stats returns batching counters.
 func (r *Replica) Stats() BatchStats {
-	return BatchStats{Batches: r.batches.Load(), Commands: r.commands.Load()}
+	return BatchStats{Batches: r.batches.Load(), Commands: r.commands.Load(),
+		FastRejects: r.fastRejects.Load(), FastReplays: r.fastReplays.Load(), Waits: r.waits.Load()}
 }
 
 // Stop stops the replica's goroutines (not the node).
@@ -173,18 +192,43 @@ func (r *Replica) Submit(ctx context.Context, cmd booking.Command) (booking.Resu
 		return booking.Result{}, &core.NotLeaderError{Leader: s.Leader}
 	}
 	cmd.ReqID = r.idPrefix | (r.idSeq.Add(1) & (1<<40 - 1))
+	var keys []string
+	if cmd.Type == booking.CmdHold && !r.cfg.DisableFastPath {
+		for {
+			res, decided, wait, ks := r.fastPath(cmd)
+			if decided {
+				return res, nil
+			}
+			if wait == nil {
+				keys = ks
+				break
+			}
+			// A conflicting hold is in flight: wait for it, then decide again.
+			r.waits.Add(1)
+			select {
+			case <-wait:
+			case <-ctx.Done():
+				return booking.Result{}, ctx.Err()
+			case <-r.stopC:
+				return booking.Result{}, ErrStopped
+			}
+		}
+	}
 	req := &request{cmd: cmd, resC: make(chan result, 1)}
 	r.mu.Lock()
 	r.waiters[cmd.ReqID] = req
+	if len(keys) > 0 {
+		r.reqKeys[cmd.ReqID] = keys
+	}
 	r.mu.Unlock()
 
 	select {
 	case r.reqC <- req:
 	case <-ctx.Done():
-		r.forget(cmd.ReqID)
+		r.forgetUnsent(cmd.ReqID)
 		return booking.Result{}, ctx.Err()
 	case <-r.stopC:
-		r.forget(cmd.ReqID)
+		r.forgetUnsent(cmd.ReqID)
 		return booking.Result{}, ErrStopped
 	}
 	select {
@@ -197,19 +241,30 @@ func (r *Replica) Submit(ctx context.Context, cmd booking.Command) (booking.Resu
 	}
 }
 
+// forget stops waiting for a request that is already in the pipeline. Its
+// inflight keys stay registered until its batch finishes.
 func (r *Replica) forget(id uint64) {
 	r.mu.Lock()
 	delete(r.waiters, id)
 	r.mu.Unlock()
 }
 
-// resolve hands a result to a waiting caller, if one is still waiting.
-// Caller holds r.mu.
+// forgetUnsent drops a request that never reached the batcher.
+func (r *Replica) forgetUnsent(id uint64) {
+	r.mu.Lock()
+	delete(r.waiters, id)
+	r.releaseKeysLocked(id)
+	r.mu.Unlock()
+}
+
+// resolveLocked hands a result to the caller (if still waiting) and releases
+// the request's inflight keys. Caller holds r.mu.
 func (r *Replica) resolveLocked(id uint64, res result) {
 	if w, ok := r.waiters[id]; ok {
 		delete(r.waiters, id)
 		w.resC <- res
 	}
+	r.releaseKeysLocked(id)
 }
 
 // ---------------------------------------------------------------- batcher
@@ -370,6 +425,9 @@ func (r *Replica) failAll(err error) {
 	defer r.mu.Unlock()
 	for id := range r.waiters {
 		r.resolveLocked(id, result{err: err})
+	}
+	for id := range r.reqKeys {
+		r.releaseKeysLocked(id)
 	}
 	r.pending = nil
 }
