@@ -107,6 +107,8 @@ type BatchStats struct {
 	FastRejects       uint64 // holds rejected from committed state, no log entry
 	FastReplays       uint64 // retries answered from a committed idempotency record
 	Waits             uint64 // times a request waited for a conflicting in-flight hold
+	LeaseReads        uint64 // ListOpen answered under the lease (no network)
+	ReadIndexReads    uint64 // ListOpen that needed a heartbeat round first
 }
 
 // Replica is one server of the Raft slot store.
@@ -130,6 +132,7 @@ type Replica struct {
 
 	batches, commands               atomic.Uint64
 	fastRejects, fastReplays, waits atomic.Uint64
+	leaseReads, readIndexReads      atomic.Uint64
 	applyErr                        atomic.Pointer[error]
 
 	stopC chan struct{}
@@ -170,7 +173,8 @@ func (r *Replica) FSM() *booking.FSM { return r.fsm }
 // Stats returns batching counters.
 func (r *Replica) Stats() BatchStats {
 	return BatchStats{Batches: r.batches.Load(), Commands: r.commands.Load(),
-		FastRejects: r.fastRejects.Load(), FastReplays: r.fastReplays.Load(), Waits: r.waits.Load()}
+		FastRejects: r.fastRejects.Load(), FastReplays: r.fastReplays.Load(), Waits: r.waits.Load(),
+		LeaseReads: r.leaseReads.Load(), ReadIndexReads: r.readIndexReads.Load()}
 }
 
 // Stop stops the replica's goroutines (not the node).

@@ -25,14 +25,17 @@ type cluster struct {
 	cfg Config
 	// attempt is how long a client waits for one try before retrying.
 	attempt time.Duration
+	tweak   func(*core.Config) // optional per-test node settings
 	mu      sync.Mutex
 	reps    map[string]*Replica
 }
 
-func newCluster(t *testing.T, cfg Config) *cluster {
+func newCluster(t *testing.T, cfg Config) *cluster { return newClusterWith(t, cfg, nil) }
+
+func newClusterWith(t *testing.T, cfg Config, tweak func(*core.Config)) *cluster {
 	t.Helper()
 	c := &cluster{t: t, net: core.NewSimNetwork(1), ids: []string{"n1", "n2", "n3"},
-		dir: t.TempDir(), cfg: cfg, attempt: 500 * time.Millisecond, reps: map[string]*Replica{}}
+		dir: t.TempDir(), cfg: cfg, attempt: 500 * time.Millisecond, tweak: tweak, reps: map[string]*Replica{}}
 	for _, id := range c.ids {
 		c.start(id)
 	}
@@ -46,10 +49,14 @@ func newCluster(t *testing.T, cfg Config) *cluster {
 
 func (c *cluster) start(id string) {
 	c.t.Helper()
-	n, err := core.NewNode(core.Config{
+	ncfg := core.Config{
 		ID: id, Peers: c.ids, DataDir: filepath.Join(c.dir, id),
 		HeartbeatInterval: 20 * time.Millisecond, ElectionTimeout: 200 * time.Millisecond,
-	}, c.net.Transport(id))
+	}
+	if c.tweak != nil {
+		c.tweak(&ncfg)
+	}
+	n, err := core.NewNode(ncfg, c.net.Transport(id))
 	if err != nil {
 		c.t.Fatal(err)
 	}
