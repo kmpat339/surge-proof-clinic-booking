@@ -127,7 +127,7 @@ func newStore(ctx context.Context) (slotstore.Store, string, error) {
 		}
 		// demo size comes from the env, so load tests can ask for more slots (single task only)
 		clinics, perType := envInt("SEED_CLINICS", 3), envInt("SEED_SLOTS_PER_TYPE", 8)
-		return memstore.New(demoSlots(clinics, perType)), "memory", nil
+		return memstore.New(slotstore.DemoSlots(clinics, perType)), "memory", nil
 	case "dynamodb":
 		table := os.Getenv("TABLE_NAME")
 		if table == "" {
@@ -283,30 +283,6 @@ func requestLog(logger *slog.Logger) gin.HandlerFunc {
 			"error", c.Errors.String(),
 		)
 	}
-}
-
-// demoSlots builds sample slots for the in-memory store: clinics x 2 types, perType
-// slots each, every 15 minutes from 9:00 on Dec 14 2026. All start open.
-// The defaults (3 clinics, 8 per type = 48 slots) suit a demo; load tests set
-// SEED_CLINICS and SEED_SLOTS_PER_TYPE for more (e.g. 50 x 10 = 1,000 slots).
-func demoSlots(clinics, perType int) []slotstore.Slot {
-	day := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
-	var slots []slotstore.Slot
-	for c := 1; c <= clinics; c++ {
-		for t, apptType := range []string{"covid-vaccine", "flu-shot"} {
-			for i := 0; i < perType; i++ {
-				start := day.Add(time.Duration(t*perType+i) * 15 * time.Minute) // types get different times
-				slots = append(slots, slotstore.Slot{
-					ClinicID: fmt.Sprintf("clinic-%d", c),
-					SlotID:   start.Format("2006-01-02T15:04"), // Go's layout for "YYYY-MM-DDTHH:MM"
-					Type:     apptType,
-					Start:    start,
-					Status:   slotstore.StatusOpen,
-				})
-			}
-		}
-	}
-	return slots
 }
 
 // envInt reads a positive whole number from the environment, or returns def.
