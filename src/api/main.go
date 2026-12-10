@@ -17,6 +17,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/client"
 	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore"
 	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore/dynamostore"
 	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore/memstore"
@@ -134,9 +135,18 @@ func newStore(ctx context.Context) (slotstore.Store, string, error) {
 		}
 		return dynamostore.New(db, table), "dynamodb", nil
 	case "raft":
-		// placeholder: Nishit's Raft client (a slotstore.Store that talks to the
-		// Raft nodes) gets plugged in here for E6
-		return nil, "", errors.New("STORE_BACKEND=raft: Raft store not wired in yet")
+		// Nishit's Raft store (E6): a client that finds the Raft leader, follows
+		// redirects, and retries unknown outcomes with the same idempotency key.
+		// RAFT_NODES lists each node's API address, e.g. "10.0.1.10:7000,10.0.2.10:7000,10.0.3.10:7000".
+		nodes := client.ParseNodes(os.Getenv("RAFT_NODES"))
+		if len(nodes) == 0 {
+			return nil, "", errors.New("STORE_BACKEND=raft needs RAFT_NODES (the Raft nodes' API addresses, comma-separated)")
+		}
+		rc, err := client.New(client.Config{Nodes: nodes})
+		if err != nil {
+			return nil, "", err
+		}
+		return rc, "raft", nil
 	default:
 		return nil, "", fmt.Errorf("unknown STORE_BACKEND %q (want memory, dynamodb or raft)", backend)
 	}
@@ -250,6 +260,11 @@ func writeErr(c *gin.Context, err error) {
 		c.JSON(http.StatusConflict, gin.H{"error": "patient_has_hold"})
 	case errors.Is(err, slotstore.ErrHoldExpired):
 		c.JSON(http.StatusGone, gin.H{"error": "hold_expired"}) // 410 = it existed but is gone
+	case errors.Is(err, client.ErrUnavailable):
+		// Raft store: no majority answered in time, so the outcome is unknown.
+		// 503 = retry later (safe with the same Idempotency-Key), not a server bug.
+		c.Error(err)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "unavailable"})
 	default:
 		c.Error(err) // keep the real error for the log line
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal"})
