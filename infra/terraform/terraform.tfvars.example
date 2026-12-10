@@ -1,0 +1,17 @@
+# Settings normally live in infra/terraform/clinic.auto.tfvars.json, written by
+#   ./setup.sh settings                      (menu)
+#   ./setup.sh deploy --set NAME=VALUE       (one-liner)
+# A terraform.tfvars (gitignored) also works for anything ./setup.sh settings doesn't list.
+# Examples:
+
+# aws_region = "us-east-1"
+
+# Who can open Grafana (:3000) and Prometheus (:9090). Unset = this laptop's current IP
+# operator_cidrs = ["203.0.113.7/32", "198.51.100.20/32"]
+
+# E2: HOLD_MODE = naive | lock | conditional. E3: cache lifetime.
+# extra_env = { HOLD_MODE = "conditional", CACHE_TTL_MS = "1000" }
+
+# E5: faster health checks (default 30s x 2)
+# health_check_interval            = 10
+# health_check_unhealthy_threshold = 2
