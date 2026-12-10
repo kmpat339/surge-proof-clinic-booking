@@ -45,6 +45,28 @@ type TCPTransport struct {
 	inbound map[net.Conn]struct{}
 
 	Dropped atomic.Uint64 // messages dropped because a peer's queue was full
+
+	// blocked simulates a network partition for experiments (R3): messages to
+	// and from these node IDs are dropped. nil = no partition.
+	blocked atomic.Pointer[map[string]bool]
+}
+
+// Block drops all Raft traffic to and from the given nodes until Unblock,
+// as if the network between them were cut. Clients can still reach this node.
+func (t *TCPTransport) Block(ids ...string) {
+	m := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		m[id] = true
+	}
+	t.blocked.Store(&m)
+}
+
+// Unblock ends a Block.
+func (t *TCPTransport) Unblock() { t.blocked.Store(nil) }
+
+func (t *TCPTransport) isBlocked(id string) bool {
+	m := t.blocked.Load()
+	return m != nil && (*m)[id]
 }
 
 type peerConn struct {
@@ -86,7 +108,7 @@ func (t *TCPTransport) Addr() string { return t.ln.Addr().String() }
 
 func (t *TCPTransport) Send(m Message) {
 	p, ok := t.peers[m.To]
-	if !ok {
+	if !ok || t.isBlocked(m.To) {
 		return
 	}
 	select {
@@ -177,6 +199,9 @@ func (t *TCPTransport) readLoop(c net.Conn) {
 		if err != nil {
 			log.Printf("raft transport: bad message from %s: %v", c.RemoteAddr(), err)
 			return
+		}
+		if t.isBlocked(m.From) {
+			continue // partitioned: as if it never arrived
 		}
 		select {
 		case t.recvC <- m: // blocks when the node is behind: natural back-pressure on this peer

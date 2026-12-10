@@ -96,3 +96,34 @@ func TestSimNetworkCutAndHeal(t *testing.T) {
 		t.Fatal("message not delivered after heal")
 	}
 }
+
+// Block cuts Raft traffic both ways (experiment R3); Unblock restores it.
+func TestTCPTransportBlock(t *testing.T) {
+	a, err := NewTCPTransport("a", "127.0.0.1:0", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := NewTCPTransport("b", "127.0.0.1:0", map[string]string{"a": a.Addr()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	defer b.Close()
+	a.Block("b") // a refuses b's messages
+	b.Send(Message{Type: MsgHeartbeat, From: "b", To: "a", Ctx: 1})
+	select {
+	case m := <-a.Recv():
+		t.Fatalf("blocked message delivered: %v", m)
+	case <-time.After(100 * time.Millisecond):
+	}
+	a.Unblock()
+	b.Send(Message{Type: MsgHeartbeat, From: "b", To: "a", Ctx: 2})
+	select {
+	case m := <-a.Recv():
+		if m.Ctx != 2 {
+			t.Fatalf("got %v", m)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("message not delivered after Unblock")
+	}
+}
