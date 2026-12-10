@@ -103,19 +103,24 @@ func TestExpiredHoldIsAvailable(t *testing.T) {
 	}
 }
 
-// Retrying Hold with the same key gets the slot again; other patients are rejected,
-// even if they send the same key.
+// Retrying Hold with the same key returns the original receipt (no timer reset);
+// a new key, or another patient with the same key, is rejected.
 func TestHoldIdempotencyKey(t *testing.T) {
 	st := New(oneSlot)
 	ctx := context.Background()
 	slot := oneSlot[0].SlotID
 
-	if _, err := st.Hold(ctx, "clinic-1", slot, "patient-1", "key-A"); err != nil {
+	first, err := st.Hold(ctx, "clinic-1", slot, "patient-1", "key-A")
+	if err != nil {
 		t.Fatal(err)
 	}
+	time.Sleep(5 * time.Millisecond) // so a reset timer would show a later expiry
 	retry, err := st.Hold(ctx, "clinic-1", slot, "patient-1", "key-A")
-	if err != nil || retry.PatientID != "patient-1" || retry.SlotID != slot {
-		t.Fatalf("retry: expected patient-1's hold back, got %+v, %v", retry, err)
+	if err != nil || retry.PatientID != "patient-1" || !retry.ExpiresAt.Equal(first.ExpiresAt) {
+		t.Fatalf("retry: expected the original receipt %+v (same expiry), got %+v, %v", first, retry, err)
+	}
+	if _, err := st.Hold(ctx, "clinic-1", slot, "patient-1", "key-B"); !errors.Is(err, slotstore.ErrSlotTaken) {
+		t.Fatalf("same patient, new key: expected ErrSlotTaken, got %v", err)
 	}
 	if _, err := st.Hold(ctx, "clinic-1", slot, "patient-2", "key-B"); !errors.Is(err, slotstore.ErrSlotTaken) {
 		t.Fatalf("expected ErrSlotTaken for a different patient, got %v", err)
@@ -197,5 +202,25 @@ func TestReleaseReopensSlot(t *testing.T) {
 	}
 	if err := st.Release(ctx, h); !errors.Is(err, slotstore.ErrHoldExpired) {
 		t.Fatalf("second release: expected ErrHoldExpired, got %v", err)
+	}
+}
+
+// Hold, confirm, then a retried Hold (its first reply was lost) gets the receipt
+// back instead of "slot taken".
+func TestHoldRetryAfterConfirm(t *testing.T) {
+	st := New(oneSlot)
+	ctx := context.Background()
+	slot := oneSlot[0].SlotID
+
+	first, _ := st.Hold(ctx, "clinic-1", slot, "patient-1", "key-A")
+	if err := st.Confirm(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := st.Hold(ctx, "clinic-1", slot, "patient-1", "key-A")
+	if err != nil || !retry.ExpiresAt.Equal(first.ExpiresAt) {
+		t.Fatalf("retry after confirm: expected the original receipt, got %+v, %v", retry, err)
+	}
+	if open, _ := st.ListOpen(ctx, "clinic-1", "covid-vaccine"); len(open) != 0 {
+		t.Fatalf("slot must stay booked, got %+v", open)
 	}
 }

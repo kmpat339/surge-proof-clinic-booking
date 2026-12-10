@@ -114,17 +114,20 @@ func TestHoldNotFound(t *testing.T) {
 	}
 }
 
-// A retry with the same key gets the slot again; another patient can't, even
-// with the same key.
+// A retry with the same key returns the original receipt (no timer reset);
+// another patient can't, even with the same key.
 func TestHoldRetrySameKey(t *testing.T) {
 	st := newTestStore(t, openSlot())
 	ctx := context.Background()
 
-	if _, err := st.Hold(ctx, "clinic-1", slotID, "p1", "key-A"); err != nil {
+	first, err := st.Hold(ctx, "clinic-1", slotID, "p1", "key-A")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.Hold(ctx, "clinic-1", slotID, "p1", "key-A"); err != nil {
-		t.Fatalf("retry should succeed, got %v", err)
+	time.Sleep(5 * time.Millisecond) // so a reset timer would show a later expiry
+	retry, err := st.Hold(ctx, "clinic-1", slotID, "p1", "key-A")
+	if err != nil || !retry.ExpiresAt.Equal(first.ExpiresAt) {
+		t.Fatalf("retry: expected the original receipt %+v (same expiry), got %+v, %v", first, retry, err)
 	}
 	if _, err := st.Hold(ctx, "clinic-1", slotID, "p2", "key-A"); !errors.Is(err, slotstore.ErrSlotTaken) {
 		t.Fatalf("other patient with same key: expected ErrSlotTaken, got %v", err)
@@ -241,5 +244,24 @@ func TestListOpenFilters(t *testing.T) {
 	}
 	if open[1].Status != slotstore.StatusOpen || open[0].Start.Hour() != 9 {
 		t.Fatalf("expected status open and a parsed start time, got %+v", open[1])
+	}
+}
+
+// Hold, confirm, then a retried Hold (its first reply was lost) gets the receipt
+// back instead of "slot taken", and the slot stays booked.
+func TestHoldRetryAfterConfirm(t *testing.T) {
+	st := newTestStore(t, openSlot())
+	ctx := context.Background()
+
+	first, _ := st.Hold(ctx, "clinic-1", slotID, "p1", "key-A")
+	if err := st.Confirm(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := st.Hold(ctx, "clinic-1", slotID, "p1", "key-A")
+	if err != nil || !retry.ExpiresAt.Equal(first.ExpiresAt) {
+		t.Fatalf("retry after confirm: expected the original receipt, got %+v, %v", retry, err)
+	}
+	if open, _ := st.ListOpen(ctx, "clinic-1", "covid-vaccine"); len(open) != 0 {
+		t.Fatalf("slot must stay booked, got %+v", open)
 	}
 }

@@ -63,28 +63,26 @@ func NewClient(ctx context.Context, endpoint string) (*dynamodb.Client, error) {
 
 // Hold reserves a slot for HoldDuration with ONE conditional write. DynamoDB
 // applies the write only if the slot exists and is open, or its old hold
-// expired, or it is still held by this patient under this same idempotency key
-// (a retry). Two servers racing for one slot can't both pass: DynamoDB applies
+// expired. Two servers racing for one slot can't both pass: DynamoDB applies
 // writes to one item one at a time, so the second sees the first's "held".
+// A retry (the slot is still held, or already booked, by this patient under
+// this same idempotency key) gets the original receipt back and writes nothing,
+// so retrying can't extend a hold.
 // Input: clinic, slot, patient, idempotency key (empty = no retry protection).
 // Output: a Hold receipt, or ErrNotFound / ErrSlotTaken, or a DynamoDB error.
 func (s *Store) Hold(ctx context.Context, clinicID, slotID, patientID, idempotencyKey string) (slotstore.Hold, error) {
 	now := time.Now()
-	until := now.Add(slotstore.HoldDuration)
-
-	// the check DynamoDB runs before writing; status is a DynamoDB reserved
-	// word, so it goes through the #st placeholder
-	cond := "attribute_exists(clinic_id) AND (#st = :open OR (#st = :held AND hold_until < :now)"
-	if idempotencyKey != "" {
-		cond += " OR (#st = :held AND held_by = :p AND hold_key = :k)" // a retry of this same hold
-	}
-	cond += ")"
+	// rounded to whole milliseconds (what DynamoDB stores), so a retry's receipt
+	// matches the first one exactly
+	until := time.UnixMilli(now.Add(slotstore.HoldDuration).UnixMilli())
 
 	_, err := s.db.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName:                aws.String(s.table),
-		Key:                      itemKey(clinicID, slotID),
-		UpdateExpression:         aws.String("SET #st = :held, held_by = :p, hold_until = :until, hold_key = :k"),
-		ConditionExpression:      aws.String(cond),
+		TableName:        aws.String(s.table),
+		Key:              itemKey(clinicID, slotID),
+		UpdateExpression: aws.String("SET #st = :held, held_by = :p, hold_until = :until, hold_key = :k"),
+		// the check DynamoDB runs before writing; status is a DynamoDB reserved
+		// word, so it goes through the #st placeholder
+		ConditionExpression:      aws.String("attribute_exists(clinic_id) AND (#st = :open OR (#st = :held AND hold_until < :now))"),
 		ExpressionAttributeNames: map[string]string{"#st": "status"},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
 			":open":  str(string(slotstore.StatusOpen)),
@@ -101,8 +99,18 @@ func (s *Store) Hold(ctx context.Context, clinicID, slotID, patientID, idempoten
 	if err != nil {
 		var failed *types.ConditionalCheckFailedException
 		if errors.As(err, &failed) { // errors.As: "is this error (or one it wraps) that type?"
-			if len(failed.Item) == 0 {
+			old := failed.Item // the slot as it was when DynamoDB refused
+			if len(old) == 0 {
 				return slotstore.Hold{}, slotstore.ErrNotFound // no item came back = no such slot
+			}
+
+			// a retry: still my live hold (or my booking) under my key, so hand
+			// back the original receipt with its original expiry, nothing written
+			exp := getMillis(old, "hold_until")
+			st := getS(old, "status")
+			mine := idempotencyKey != "" && getS(old, "held_by") == patientID && getS(old, "hold_key") == idempotencyKey
+			if mine && (st == string(slotstore.StatusBooked) || (st == string(slotstore.StatusHeld) && now.Before(exp))) {
+				return slotstore.Hold{ClinicID: clinicID, SlotID: slotID, PatientID: patientID, ExpiresAt: exp}, nil
 			}
 			return slotstore.Hold{}, slotstore.ErrSlotTaken
 		}
@@ -118,9 +126,11 @@ func (s *Store) Hold(ctx context.Context, clinicID, slotID, patientID, idempoten
 // Input: the Hold receipt. Output: nil, ErrHoldExpired, or a DynamoDB error.
 func (s *Store) Confirm(ctx context.Context, h slotstore.Hold) error {
 	_, err := s.db.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName:                aws.String(s.table),
-		Key:                      itemKey(h.ClinicID, h.SlotID),
-		UpdateExpression:         aws.String("SET #st = :booked REMOVE hold_until"), // bookings don't expire
+		TableName: aws.String(s.table),
+		Key:       itemKey(h.ClinicID, h.SlotID),
+		// hold_until stays, so a retried Hold can return the original receipt;
+		// booked slots are never treated as free, whatever hold_until says
+		UpdateExpression:         aws.String("SET #st = :booked"),
 		ConditionExpression:      aws.String("held_by = :p AND ((#st = :held AND hold_until > :now) OR #st = :booked)"),
 		ExpressionAttributeNames: map[string]string{"#st": "status"},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
@@ -213,6 +223,20 @@ func getS(item map[string]types.AttributeValue, name string) string {
 		return v.Value
 	}
 	return ""
+}
+
+// getMillis reads a Unix-milliseconds number attribute back into a time, or
+// the zero time if it's missing or not a number.
+func getMillis(item map[string]types.AttributeValue, name string) time.Time {
+	v, ok := item[name].(*types.AttributeValueMemberN)
+	if !ok {
+		return time.Time{}
+	}
+	ms, err := strconv.ParseInt(v.Value, 10, 64) // DynamoDB sends numbers as strings
+	if err != nil {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms)
 }
 
 // itemKey builds the primary key (partition + sort key) of one slot item.
