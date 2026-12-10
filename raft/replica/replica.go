@@ -1,0 +1,375 @@
+// Package replica ties one Raft node (raft/core) to the booking state machine
+// (raft/booking). A Replica is one server of the Raft slot store.
+//
+// On the leader, a request goes through three goroutines:
+//
+//		caller --Submit--> batcher --Propose--> Raft log ... commit
+//		                                                       |
+//		caller <--result-- applier <--Applied()----------------+
+//
+//	  - batcher: packs waiting requests into ONE log entry with ONE leader
+//	    timestamp. At most MaxInflightBatches entries are in flight; while they
+//	    commit, new requests queue up and go into the next, bigger batch. So
+//	    batches grow on their own under load (like group commit) and add no
+//	    waiting when load is light.
+//	  - applier: applies every committed entry to the state machine, on every
+//	    node, and hands each result to the caller that is waiting for it.
+//	  - watcher: if this node stops being leader, fails waiting requests with a
+//	    retryable error. Their entries may or may not commit later; the caller
+//	    retries with the same idempotency key and gets the real outcome.
+package replica
+
+import (
+	"context"
+	"errors"
+	"math/rand"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/booking"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/core"
+)
+
+var (
+	// ErrLeadershipLost means the request was proposed but this node stopped
+	// being leader before the result was known. It may or may not have taken
+	// effect; retry with the same idempotency key to find out.
+	ErrLeadershipLost = errors.New("replica: leadership lost before commit; retry with the same idempotency key")
+	// ErrStopped is returned after Stop.
+	ErrStopped = errors.New("replica: stopped")
+)
+
+// IsRetryable reports whether a client should retry err on the current leader
+// (with the same idempotency key). Every "the server went away before
+// answering" case is retryable: the command may or may not have committed,
+// and only a retry with the same key can find out safely.
+func IsRetryable(err error) bool {
+	return core.IsNotLeader(err) || errors.Is(err, ErrLeadershipLost) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, core.ErrStopped) ||
+		errors.Is(err, ErrStopped)
+}
+
+// Config tunes batching. Zero values get defaults.
+type Config struct {
+	// MaxBatch caps how many commands go into one log entry.
+	MaxBatch int
+	// MaxInflightBatches caps how many entries this leader has proposed but not
+	// yet applied. Smaller = bigger batches and fewer entries; larger = lower
+	// latency at light load.
+	MaxInflightBatches int
+	// Clock is the leader's clock for timestamps (tests may fake it).
+	Clock func() time.Time
+}
+
+func (c Config) withDefaults() Config {
+	if c.MaxBatch == 0 {
+		c.MaxBatch = 2048
+	}
+	if c.MaxInflightBatches == 0 {
+		c.MaxInflightBatches = 8
+	}
+	if c.Clock == nil {
+		c.Clock = time.Now
+	}
+	return c
+}
+
+type result struct {
+	res booking.Result
+	err error
+}
+
+type request struct {
+	cmd  booking.Command
+	resC chan result // buffered(1): the applier/watcher never blocks on a caller
+}
+
+// batch is one proposed log entry this leader is waiting on.
+type batch struct {
+	index, term uint64
+	ids         []uint64
+}
+
+// BatchStats are counters for metrics and the E6 report.
+type BatchStats struct {
+	Batches, Commands uint64 // proposed by this node while leader
+}
+
+// Replica is one server of the Raft slot store.
+type Replica struct {
+	node *core.Node
+	fsm  *booking.FSM
+	cfg  Config
+
+	reqC  chan *request
+	slots chan struct{} // semaphore: one token per in-flight batch
+
+	mu      sync.Mutex
+	waiters map[uint64]*request // ReqID -> caller waiting for its result
+	pending []batch             // proposed, not yet applied, in index order
+	applied uint64
+
+	idPrefix uint64
+	idSeq    atomic.Uint64
+
+	batches, commands atomic.Uint64
+	applyErr          atomic.Pointer[error]
+
+	stopC chan struct{}
+	wg    sync.WaitGroup
+}
+
+// New starts a replica on top of a running node. The replica owns the node's
+// Applied() stream: nothing else may read it.
+func New(node *core.Node, fsm *booking.FSM, cfg Config) *Replica {
+	cfg = cfg.withDefaults()
+	r := &Replica{
+		node:    node,
+		fsm:     fsm,
+		cfg:     cfg,
+		reqC:    make(chan *request, 65536),
+		slots:   make(chan struct{}, cfg.MaxInflightBatches),
+		waiters: make(map[uint64]*request),
+		// Request IDs must be unique across every leader that ever proposes,
+		// so the top 24 bits are random per process.
+		idPrefix: uint64(rand.New(rand.NewSource(time.Now().UnixNano())).Int63n(1<<24)) << 40,
+		stopC:    make(chan struct{}),
+	}
+	r.wg.Add(3)
+	go r.batcher()
+	go r.applier()
+	go r.watcher()
+	return r
+}
+
+// Node returns the underlying Raft node.
+func (r *Replica) Node() *core.Node { return r.node }
+
+// FSM returns the state machine (read-only use).
+func (r *Replica) FSM() *booking.FSM { return r.fsm }
+
+// Stats returns batching counters.
+func (r *Replica) Stats() BatchStats {
+	return BatchStats{Batches: r.batches.Load(), Commands: r.commands.Load()}
+}
+
+// Stop stops the replica's goroutines (not the node).
+func (r *Replica) Stop() {
+	select {
+	case <-r.stopC:
+	default:
+		close(r.stopC)
+	}
+	r.wg.Wait()
+	r.failAll(ErrStopped)
+}
+
+// Submit runs one command through consensus and returns its result. Only the
+// leader accepts commands; other nodes return a core.NotLeaderError naming
+// the leader they know of.
+func (r *Replica) Submit(ctx context.Context, cmd booking.Command) (booking.Result, error) {
+	if s := r.node.Status(); s.Role != core.Leader {
+		return booking.Result{}, &core.NotLeaderError{Leader: s.Leader}
+	}
+	cmd.ReqID = r.idPrefix | (r.idSeq.Add(1) & (1<<40 - 1))
+	req := &request{cmd: cmd, resC: make(chan result, 1)}
+	r.mu.Lock()
+	r.waiters[cmd.ReqID] = req
+	r.mu.Unlock()
+
+	select {
+	case r.reqC <- req:
+	case <-ctx.Done():
+		r.forget(cmd.ReqID)
+		return booking.Result{}, ctx.Err()
+	case <-r.stopC:
+		r.forget(cmd.ReqID)
+		return booking.Result{}, ErrStopped
+	}
+	select {
+	case res := <-req.resC:
+		return res.res, res.err
+	case <-ctx.Done():
+		// The command may still commit; a retry with the same key will see it.
+		r.forget(cmd.ReqID)
+		return booking.Result{}, ctx.Err()
+	}
+}
+
+func (r *Replica) forget(id uint64) {
+	r.mu.Lock()
+	delete(r.waiters, id)
+	r.mu.Unlock()
+}
+
+// resolve hands a result to a waiting caller, if one is still waiting.
+// Caller holds r.mu.
+func (r *Replica) resolveLocked(id uint64, res result) {
+	if w, ok := r.waiters[id]; ok {
+		delete(r.waiters, id)
+		w.resC <- res
+	}
+}
+
+// ---------------------------------------------------------------- batcher
+
+func (r *Replica) batcher() {
+	defer r.wg.Done()
+	var lastStamp time.Time
+	for {
+		// Wait for room in the pipeline FIRST, then take everything queued:
+		// while all slots are busy, requests pile up and form a bigger batch.
+		select {
+		case r.slots <- struct{}{}:
+		case <-r.stopC:
+			return
+		}
+		var first *request
+		select {
+		case first = <-r.reqC:
+		case <-r.stopC:
+			return
+		}
+		reqs := []*request{first}
+	drain:
+		for len(reqs) < r.cfg.MaxBatch {
+			select {
+			case q := <-r.reqC:
+				reqs = append(reqs, q)
+			default:
+				break drain
+			}
+		}
+
+		// One timestamp for the whole entry, never behind an earlier one
+		// (a new leader's clock may be behind the old leader's).
+		stamp := r.cfg.Clock().UTC()
+		if fnow := r.fsm.Now(); stamp.Before(fnow) {
+			stamp = fnow
+		}
+		if stamp.Before(lastStamp) {
+			stamp = lastStamp
+		}
+		lastStamp = stamp
+
+		b := booking.Batch{Stamp: stamp, Cmds: make([]booking.Command, len(reqs))}
+		ids := make([]uint64, len(reqs))
+		for i, q := range reqs {
+			b.Cmds[i] = q.cmd
+			ids[i] = q.cmd.ReqID
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		index, term, err := r.node.Propose(ctx, booking.EncodeBatch(b))
+		cancel()
+
+		r.mu.Lock()
+		if err != nil {
+			for _, id := range ids {
+				r.resolveLocked(id, result{err: err})
+			}
+			r.mu.Unlock()
+			<-r.slots
+			continue
+		}
+		r.batches.Add(1)
+		r.commands.Add(uint64(len(ids)))
+		if index <= r.applied {
+			// Already applied before we got here; results were delivered.
+			r.finishLocked(batch{index: index, term: term, ids: ids})
+		} else {
+			r.pending = append(r.pending, batch{index: index, term: term, ids: ids})
+		}
+		r.mu.Unlock()
+	}
+}
+
+// finishLocked releases a batch's pipeline slot and fails any of its callers
+// that did not get a result: their entry was replaced by another leader's.
+func (r *Replica) finishLocked(b batch) {
+	for _, id := range b.ids {
+		r.resolveLocked(id, result{err: ErrLeadershipLost})
+	}
+	select {
+	case <-r.slots:
+	default:
+	}
+}
+
+// ---------------------------------------------------------------- applier
+
+func (r *Replica) applier() {
+	defer r.wg.Done()
+	for {
+		var entries []core.Entry
+		select {
+		case entries = <-r.node.Applied():
+		case <-r.node.Done():
+			return
+		case <-r.stopC:
+			return
+		}
+		for _, e := range entries {
+			outs, err := r.fsm.Apply(e)
+			if err != nil {
+				r.applyErr.Store(&err)
+			}
+			r.mu.Lock()
+			for _, o := range outs {
+				r.resolveLocked(o.ReqID, result{res: o.Result})
+			}
+			r.applied = e.Index
+			for len(r.pending) > 0 && r.pending[0].index <= e.Index {
+				r.finishLocked(r.pending[0])
+				r.pending = r.pending[1:]
+			}
+			r.mu.Unlock()
+		}
+	}
+}
+
+// ApplyError returns the first error the state machine reported (nil if none).
+func (r *Replica) ApplyError() error {
+	if p := r.applyErr.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------- watcher
+
+// watcher fails in-flight requests when this node is no longer the leader of
+// the term in which they were proposed.
+func (r *Replica) watcher() {
+	defer r.wg.Done()
+	tk := time.NewTicker(5 * time.Millisecond)
+	defer tk.Stop()
+	for {
+		select {
+		case <-tk.C:
+		case <-r.stopC:
+			return
+		}
+		s := r.node.Status()
+		r.mu.Lock()
+		kept := r.pending[:0]
+		for _, b := range r.pending {
+			if s.Role == core.Leader && s.Term == b.term {
+				kept = append(kept, b)
+			} else {
+				r.finishLocked(b)
+			}
+		}
+		r.pending = kept
+		r.mu.Unlock()
+	}
+}
+
+func (r *Replica) failAll(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id := range r.waiters {
+		r.resolveLocked(id, result{err: err})
+	}
+	r.pending = nil
+}
