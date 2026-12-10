@@ -1,0 +1,12 @@
+# Dashboards are files in the image (infra/monitoring/grafana/dashboards), so every deploy
+# brings them back. Edit in the UI, then export the JSON into the repo to keep a change.
+apiVersion: 1
+
+providers:
+  - name: clinic
+    folder: Clinic booking
+    type: file
+    disableDeletion: true
+    allowUiUpdates: true
+    options:
+      path: /etc/grafana/dashboards

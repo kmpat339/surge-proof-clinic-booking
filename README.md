@@ -46,7 +46,7 @@ When COVID vaccine eligibility opened in early 2021, booking sites failed across
 |---|---|
 | `src/` | Go booking service (API, slot-store interface, DynamoDB store) |
 | `raft/` | Raft slot store |
-| `terraform/` | AWS infrastructure (ECS, ALB, DynamoDB, Redis, SQS) |
+| `infra/` | AWS infrastructure (Terraform), monitoring, deploy wizard; run it with `./setup.sh` ([infra/README.md](infra/README.md)) |
 | `locust/` | Load tests (ramp, spike, flash crowd) |
 | `experiments/` | Scripts and results for E1–E6 |
 | `docs/` | Proposal and reports |

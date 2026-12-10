@@ -59,3 +59,9 @@ __pycache__/
 *.pyc
 .venv/
 .DS_Store
+
+# setup wizard: build output, logs, plan files
+.clinic/
+*.tfplan
+# settings and image tags written by ./setup.sh (JSON tfvars)
+*.tfvars.json

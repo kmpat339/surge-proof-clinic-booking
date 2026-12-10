@@ -1,0 +1,23 @@
+# Prometheus for the booking experiments. Targets come from the discovery sidecar,
+# which writes /sd/<job>.json from the ECS API every 10 s (Cloud Map is blocked in
+# Learner Lab, and scraping through the ALB would mix all tasks into one series).
+global:
+  scrape_interval: 5s   # fine enough to see an E5 failure window
+  scrape_timeout: 4s
+  evaluation_interval: 5s
+
+scrape_configs:
+  # every booking task, scraped directly on its private IP
+  - job_name: booking
+    metrics_path: /metrics
+    file_sd_configs:
+      - files: [/sd/booking.json]
+        refresh_interval: 10s
+    relabel_configs:
+      # "instance" = task id instead of ip:port, so a replaced task is a new, named series
+      - source_labels: [task]
+        target_label: instance
+
+  - job_name: prometheus
+    static_configs:
+      - targets: [localhost:9090]

@@ -1,0 +1,4 @@
+# scripts source common.sh from their own directory
+source-path=SCRIPTDIR
+# AWS CLI --query (JMESPath) uses backticks inside single quotes on purpose
+disable=SC2016
