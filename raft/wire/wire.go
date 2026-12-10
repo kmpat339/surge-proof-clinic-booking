@@ -1,0 +1,173 @@
+// Package wire defines the HTTP/JSON API between the Raft slot store's nodes
+// and its clients: request and response bodies, error codes, and their HTTP
+// statuses. The server (raft/server) and the client (raft/client) both use it,
+// so the two sides cannot drift apart.
+package wire
+
+import (
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Paths.
+const (
+	PathHold    = "/v1/hold"
+	PathConfirm = "/v1/confirm"
+	PathRelease = "/v1/release"
+	PathSlots   = "/v1/slots" // GET ?clinic=...&type=...
+	PathSeed    = "/v1/seed"
+	PathPolicy  = "/v1/policy"
+	PathStatus  = "/status"
+	PathExport  = "/export"
+	PathHealth  = "/health"
+	PathMetrics = "/metrics"
+)
+
+// HoldRequest is the body of POST /v1/hold.
+type HoldRequest struct {
+	ClinicID       string `json:"clinic_id"`
+	SlotID         string `json:"slot_id"` // a slot ID, or a dose pool ID (holds one dose)
+	PatientID      string `json:"patient_id"`
+	IdempotencyKey string `json:"idempotency_key"`
+}
+
+// Receipt is a hold receipt: returned by hold, sent back to confirm/release.
+// ExpiresAt may be omitted on confirm/release; if sent, it must name the hold.
+type Receipt struct {
+	ClinicID  string    `json:"clinic_id"`
+	SlotID    string    `json:"slot_id"`
+	PatientID string    `json:"patient_id"`
+	ExpiresAt time.Time `json:"expires_at,omitempty"`
+}
+
+// Slot is one open slot (or a dose pool with doses left).
+type Slot struct {
+	ClinicID string    `json:"clinic_id"`
+	SlotID   string    `json:"slot_id"`
+	Type     string    `json:"type"`
+	Start    time.Time `json:"start"`
+}
+
+// Pool describes a dose pool to seed.
+type Pool struct {
+	ClinicID string    `json:"clinic_id"`
+	PoolID   string    `json:"pool_id"`
+	Type     string    `json:"type"`
+	Start    time.Time `json:"start"`
+	Total    uint32    `json:"total"`
+}
+
+// SeedRequest is the body of POST /v1/seed.
+type SeedRequest struct {
+	Slots []Slot `json:"slots"`
+	Pools []Pool `json:"pools"`
+}
+
+// PolicyRequest is the body of POST /v1/policy.
+type PolicyRequest struct {
+	OneHoldPerPatient bool `json:"one_hold_per_patient"`
+}
+
+// OK is the body of a successful confirm/release/seed/policy.
+type OK struct {
+	Status string `json:"status"`
+}
+
+// Status is the body of GET /status.
+type Status struct {
+	ID              string `json:"id"`
+	Role            string `json:"role"`
+	Term            uint64 `json:"term"`
+	Leader          string `json:"leader"`
+	LeaderAddr      string `json:"leader_addr,omitempty"`
+	Commit          uint64 `json:"commit"`
+	LastIndex       uint64 `json:"last_index"`
+	Applied         uint64 `json:"applied"`
+	LeaseValid      bool   `json:"lease_valid"`
+	Elections       uint64 `json:"elections"`
+	LeaderChanges   uint64 `json:"leader_changes"`
+	Batches         uint64 `json:"batches"`
+	Commands        uint64 `json:"commands"`
+	FastRejects     uint64 `json:"fast_rejects"`
+	FastReplays     uint64 `json:"fast_replays"`
+	InflightWaits   uint64 `json:"inflight_waits"`
+	LeaseReads      uint64 `json:"lease_reads"`
+	ReadIndexReads  uint64 `json:"read_index_reads"`
+	TransportDrops  uint64 `json:"transport_drops"`
+	StateMachineErr string `json:"state_machine_error,omitempty"`
+}
+
+// Error codes in ErrorBody.Error.
+const (
+	CodeSlotTaken      = "slot_taken"
+	CodePatientHasHold = "patient_has_hold"
+	CodeNotFound       = "not_found"
+	CodeHoldExpired    = "hold_expired"
+	CodeNotLeader      = "not_leader" // retry on Leader / LeaderAddr
+	CodeRetry          = "retry"      // outcome unknown; retry with the same idempotency key
+	CodeBadRequest     = "bad_request"
+	CodeInternal       = "internal"
+)
+
+// ErrorBody is the body of every non-2xx response.
+type ErrorBody struct {
+	Error      string `json:"error"`
+	Message    string `json:"message,omitempty"`
+	Leader     string `json:"leader,omitempty"`
+	LeaderAddr string `json:"leader_addr,omitempty"`
+}
+
+// HTTPStatus maps an error code to its HTTP status.
+func HTTPStatus(code string) int {
+	switch code {
+	case CodeSlotTaken, CodePatientHasHold:
+		return http.StatusConflict // 409
+	case CodeNotFound:
+		return http.StatusNotFound // 404
+	case CodeHoldExpired:
+		return http.StatusGone // 410
+	case CodeNotLeader:
+		return http.StatusMisdirectedRequest // 421: right request, wrong server
+	case CodeRetry:
+		return http.StatusServiceUnavailable // 503
+	case CodeBadRequest:
+		return http.StatusBadRequest // 400
+	}
+	return http.StatusInternalServerError
+}
+
+// ParsePeers parses "n1=host:port,n2=host:port" into a map.
+func ParsePeers(s string) (map[string]string, error) {
+	out := map[string]string{}
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		id, addr, ok := strings.Cut(part, "=")
+		if !ok || id == "" || addr == "" {
+			return nil, fmt.Errorf("bad peer %q, want id=host:port", part)
+		}
+		if _, dup := out[id]; dup {
+			return nil, fmt.Errorf("peer %q listed twice", id)
+		}
+		out[id] = addr
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no peers in %q", s)
+	}
+	return out, nil
+}
+
+// PeerIDs returns the IDs of a peer map in sorted order.
+func PeerIDs(m map[string]string) []string {
+	ids := make([]string, 0, len(m))
+	for id := range m {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}

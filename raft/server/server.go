@@ -1,0 +1,242 @@
+// Package server is the HTTP API of one Raft slot-store node. Booking calls
+// only succeed on the leader; any other node answers 421 not_leader with the
+// leader's address so the client can go straight there.
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/booking"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/core"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/replica"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/wire"
+	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore"
+)
+
+// Server serves one node.
+type Server struct {
+	rep      *replica.Replica
+	apiAddrs map[string]string // node ID -> its client API address (host:port)
+	// Timeout bounds each booking request. A request that times out has an
+	// unknown outcome (503 retry); the client retries with the same key.
+	Timeout time.Duration
+	// Drops, if set, reports messages the Raft transport dropped (for /status).
+	Drops func() uint64
+}
+
+// New creates the server for a replica. apiAddrs lets non-leaders tell
+// clients where the leader's API is.
+func New(rep *replica.Replica, apiAddrs map[string]string) *Server {
+	return &Server{rep: rep, apiAddrs: apiAddrs, Timeout: 5 * time.Second}
+}
+
+// Handler returns the HTTP routes.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST "+wire.PathHold, s.hold)
+	mux.HandleFunc("POST "+wire.PathConfirm, s.receipt(booking.CmdConfirm, "booked"))
+	mux.HandleFunc("POST "+wire.PathRelease, s.receipt(booking.CmdRelease, "released"))
+	mux.HandleFunc("GET "+wire.PathSlots, s.slots)
+	mux.HandleFunc("POST "+wire.PathSeed, s.seed)
+	mux.HandleFunc("POST "+wire.PathPolicy, s.policy)
+	mux.HandleFunc("GET "+wire.PathStatus, s.status)
+	mux.HandleFunc("GET "+wire.PathExport, s.export)
+	mux.HandleFunc("GET "+wire.PathHealth, func(w http.ResponseWriter, _ *http.Request) {
+		// Cheap and local: the process is up. Leadership is in /status.
+		writeJSON(w, http.StatusOK, wire.OK{Status: "ok"})
+	})
+	return mux
+}
+
+func (s *Server) ctx(r *http.Request) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(r.Context(), s.Timeout)
+}
+
+func (s *Server) hold(w http.ResponseWriter, r *http.Request) {
+	var req wire.HoldRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if req.ClinicID == "" || req.SlotID == "" || req.PatientID == "" || req.IdempotencyKey == "" {
+		s.fail(w, errBad("clinic_id, slot_id, patient_id and idempotency_key are required"))
+		return
+	}
+	ctx, cancel := s.ctx(r)
+	defer cancel()
+	h, err := s.rep.Hold(ctx, req.ClinicID, req.SlotID, req.PatientID, req.IdempotencyKey)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, wire.Receipt{ClinicID: h.ClinicID, SlotID: h.SlotID,
+		PatientID: h.PatientID, ExpiresAt: h.ExpiresAt})
+}
+
+func (s *Server) receipt(t booking.CmdType, okStatus string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var rc wire.Receipt
+		if !readJSON(w, r, &rc) {
+			return
+		}
+		if rc.ClinicID == "" || rc.SlotID == "" || rc.PatientID == "" {
+			s.fail(w, errBad("clinic_id, slot_id and patient_id are required"))
+			return
+		}
+		ctx, cancel := s.ctx(r)
+		defer cancel()
+		h := slotstore.Hold{ClinicID: rc.ClinicID, SlotID: rc.SlotID, PatientID: rc.PatientID, ExpiresAt: rc.ExpiresAt}
+		var err error
+		if t == booking.CmdConfirm {
+			err = s.rep.Confirm(ctx, h)
+		} else {
+			err = s.rep.Release(ctx, h)
+		}
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, wire.OK{Status: okStatus})
+	}
+}
+
+func (s *Server) slots(w http.ResponseWriter, r *http.Request) {
+	clinic, typ := r.URL.Query().Get("clinic"), r.URL.Query().Get("type")
+	if clinic == "" || typ == "" {
+		s.fail(w, errBad("clinic and type query parameters are required"))
+		return
+	}
+	ctx, cancel := s.ctx(r)
+	defer cancel()
+	open, err := s.rep.ListOpen(ctx, clinic, typ)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	out := make([]wire.Slot, len(open))
+	for i, sl := range open {
+		out[i] = wire.Slot{ClinicID: sl.ClinicID, SlotID: sl.SlotID, Type: sl.Type, Start: sl.Start}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) seed(w http.ResponseWriter, r *http.Request) {
+	var req wire.SeedRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute) // seeding can be large
+	defer cancel()
+	slots := make([]slotstore.Slot, len(req.Slots))
+	for i, sl := range req.Slots {
+		slots[i] = slotstore.Slot{ClinicID: sl.ClinicID, SlotID: sl.SlotID, Type: sl.Type, Start: sl.Start}
+	}
+	if err := s.rep.SeedSlots(ctx, slots); err != nil {
+		s.fail(w, err)
+		return
+	}
+	for _, p := range req.Pools {
+		if err := s.rep.SeedPool(ctx, p.ClinicID, p.PoolID, p.Type, p.Start, p.Total); err != nil {
+			s.fail(w, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, wire.OK{Status: "seeded"})
+}
+
+func (s *Server) policy(w http.ResponseWriter, r *http.Request) {
+	var req wire.PolicyRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	var bits uint32
+	if req.OneHoldPerPatient {
+		bits |= booking.PolicyOneHoldPerPatient
+	}
+	ctx, cancel := s.ctx(r)
+	defer cancel()
+	if err := s.rep.SetPolicy(ctx, bits); err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, wire.OK{Status: "updated"})
+}
+
+func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
+	st := s.rep.Node().Status()
+	bs := s.rep.Stats()
+	out := wire.Status{
+		ID: st.ID, Role: st.Role.String(), Term: st.Term, Leader: st.Leader, LeaderAddr: s.apiAddrs[st.Leader],
+		Commit: st.Commit, LastIndex: st.LastIndex, Applied: s.rep.FSM().Applied(),
+		LeaseValid: st.LeaseValid(time.Now()), Elections: st.Elections, LeaderChanges: st.LeaderChanges,
+		Batches: bs.Batches, Commands: bs.Commands, FastRejects: bs.FastRejects, FastReplays: bs.FastReplays,
+		InflightWaits: bs.Waits, LeaseReads: bs.LeaseReads, ReadIndexReads: bs.ReadIndexReads,
+	}
+	if s.Drops != nil {
+		out.TransportDrops = s.Drops()
+	}
+	if err := s.rep.ApplyError(); err != nil {
+		out.StateMachineErr = err.Error()
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// export returns this node's full state (whatever it has applied). The check
+// script reads it after a run; comparing all three nodes' exports also shows
+// the replicas agree.
+func (s *Server) export(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.rep.FSM().Export())
+}
+
+// ---------------------------------------------------------------- errors
+
+type badRequest struct{ msg string }
+
+func (e badRequest) Error() string { return e.msg }
+
+func errBad(msg string) error { return badRequest{msg} }
+
+// fail maps any error to a wire error code and HTTP status.
+func (s *Server) fail(w http.ResponseWriter, err error) {
+	body := wire.ErrorBody{Error: wire.CodeInternal, Message: err.Error()}
+	var nl *core.NotLeaderError
+	var bad badRequest
+	switch {
+	case errors.As(err, &bad), errors.Is(err, booking.ErrBadRequest):
+		body.Error = wire.CodeBadRequest
+	case errors.Is(err, slotstore.ErrSlotTaken):
+		body.Error = wire.CodeSlotTaken
+	case errors.Is(err, slotstore.ErrPatientHasHold):
+		body.Error = wire.CodePatientHasHold
+	case errors.Is(err, slotstore.ErrNotFound):
+		body.Error = wire.CodeNotFound
+	case errors.Is(err, slotstore.ErrHoldExpired):
+		body.Error = wire.CodeHoldExpired
+	case errors.As(err, &nl):
+		body.Error, body.Leader, body.LeaderAddr = wire.CodeNotLeader, nl.Leader, s.apiAddrs[nl.Leader]
+	case replica.IsRetryable(err), errors.Is(err, context.Canceled):
+		body.Error = wire.CodeRetry
+	}
+	if body.Error != wire.CodeInternal {
+		body.Message = "" // the code says it all
+	}
+	writeJSON(w, wire.HTTPStatus(body.Error), body)
+}
+
+func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
+	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+		writeJSON(w, http.StatusBadRequest, wire.ErrorBody{Error: wire.CodeBadRequest, Message: err.Error()})
+		return false
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
