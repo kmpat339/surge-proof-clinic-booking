@@ -55,7 +55,10 @@ type Status struct {
 	CommittedInTerm bool
 	// TermStart is the index of this leader's no-op (leader only). Every write
 	// any earlier leader acknowledged is at or before it.
-	TermStart     uint64
+	TermStart uint64
+	// FollowerMatch is, on the leader, the highest log index known to be
+	// stored on each follower (LastIndex - match = how far behind it is).
+	FollowerMatch map[string]uint64
 	Elections     uint64 // elections this node started
 	LeaderChanges uint64 // times this node saw a new leader
 }
@@ -134,8 +137,9 @@ type Node struct {
 	lastLeaderSeen   time.Time // when we last heard from a valid leader (zero = never)
 	startedAt        time.Time
 
-	progress  map[string]*progress
-	termStart uint64 // index of our no-op while leader
+	progress    map[string]*progress
+	termStart   uint64      // index of our no-op while leader
+	appendTimes []seqIndexT // leader: when each appended batch entered the log (for OnCommit)
 	// Leases: every message from the leader carries the current round number
 	// (ctx); roundSent records when each round started.
 	ctx        uint64
@@ -166,6 +170,11 @@ type Node struct {
 
 type seqIndex struct{ seq, index uint64 }
 
+type seqIndexT struct {
+	index uint64
+	at    time.Time
+}
+
 // tick is the event loop's clock resolution for election and heartbeat timers.
 const tick = 10 * time.Millisecond
 
@@ -183,7 +192,7 @@ func NewNode(cfg Config, tr Transport) (*Node, error) {
 	n := &Node{
 		cfg:       cfg,
 		tr:        tr,
-		disk:      newDisk(wal),
+		disk:      newDisk(wal, cfg.OnFsync),
 		quorum:    len(cfg.Peers)/2 + 1,
 		rng:       rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(len(cfg.ID))<<32 ^ int64(hashString(cfg.ID)))),
 		hs:        rec.HardState,
@@ -338,6 +347,11 @@ func (n *Node) publish() {
 	if n.role != Leader {
 		s.LeaseUntil = time.Time{}
 		s.TermStart = 0
+	} else {
+		s.FollowerMatch = make(map[string]uint64, len(n.progress))
+		for id, pr := range n.progress {
+			s.FollowerMatch[id] = pr.match
+		}
 	}
 	n.status.Store(s)
 }
@@ -388,6 +402,9 @@ func (n *Node) appendLocal(truncFrom uint64, es []Entry) {
 		}
 	}
 	n.log = append(n.log, es...)
+	if n.role == Leader && n.cfg.OnCommit != nil {
+		n.appendTimes = append(n.appendTimes, seqIndexT{index: n.lastIndex(), at: time.Now()})
+	}
 	n.diskSeq++
 	n.seqIndex = append(n.seqIndex, seqIndex{seq: n.diskSeq, index: n.lastIndex()})
 	n.disk.ops <- diskOp{seq: n.diskSeq, truncFrom: truncFrom, entries: es}
@@ -493,6 +510,7 @@ func (n *Node) becomeFollower(term uint64, leader string) {
 	if wasLeader {
 		n.leaseUntil = time.Time{}
 		n.progress = nil
+		n.appendTimes = nil
 		n.failReads(&NotLeaderError{Leader: leader})
 	}
 }
@@ -565,6 +583,7 @@ func (n *Node) becomeLeader() {
 	n.leaseUntil = time.Time{}
 	n.ctx++
 	n.roundSent = map[uint64]time.Time{n.ctx: time.Now()}
+	n.appendTimes = nil
 	n.progress = make(map[string]*progress)
 	for _, p := range n.cfg.Peers {
 		if p != n.cfg.ID {
@@ -845,6 +864,11 @@ func (n *Node) broadcastHeartbeat() {
 		n.tr.Send(Message{Type: MsgHeartbeat, From: n.cfg.ID, To: id, Term: n.hs.Term,
 			Commit: min(pr.match, n.commit), Ctx: n.ctx})
 	}
+	if n.quorum == 1 {
+		// A one-node cluster is its own majority: nobody else can be elected,
+		// so its lease renews every heartbeat without any acknowledgements.
+		n.advanceLeaseAndReads()
+	}
 }
 
 func (n *Node) newRound() {
@@ -1045,6 +1069,14 @@ func (n *Node) maybeCommit() {
 	c := matches[n.quorum-1]
 	if c > n.commit && n.term(c) == n.hs.Term {
 		n.commit = c
+		if n.cfg.OnCommit != nil {
+			now := time.Now()
+			i := 0
+			for ; i < len(n.appendTimes) && n.appendTimes[i].index <= c; i++ {
+				n.cfg.OnCommit(now.Sub(n.appendTimes[i].at))
+			}
+			n.appendTimes = n.appendTimes[i:]
+		}
 		// Followers learn the new commit index from the next append or heartbeat.
 		if len(n.readsWaiting) > 0 && len(n.readsInFlight) == 0 {
 			n.startReadRound()

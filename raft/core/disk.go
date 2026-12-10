@@ -3,6 +3,7 @@ package core
 import (
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // disk runs WAL writes on their own goroutine so the node's event loop never
@@ -15,12 +16,13 @@ import (
 // wrote them is durable, and the leader only counts itself toward a majority
 // for entries it has made durable.
 type disk struct {
-	wal    *WAL
-	ops    chan diskOp
-	notify chan struct{} // signalled (non-blocking) after each fsync
-	done   atomic.Uint64 // highest op seq that is durable
-	err    atomic.Pointer[error]
-	wg     sync.WaitGroup
+	wal     *WAL
+	onFsync func(time.Duration, int)
+	ops     chan diskOp
+	notify  chan struct{} // signalled (non-blocking) after each fsync
+	done    atomic.Uint64 // highest op seq that is durable
+	err     atomic.Pointer[error]
+	wg      sync.WaitGroup
 }
 
 type diskOp struct {
@@ -31,8 +33,8 @@ type diskOp struct {
 	sync      chan error // non-nil: caller waits for this op to be durable
 }
 
-func newDisk(w *WAL) *disk {
-	d := &disk{wal: w, ops: make(chan diskOp, 4096), notify: make(chan struct{}, 1)}
+func newDisk(w *WAL, onFsync func(time.Duration, int)) *disk {
+	d := &disk{wal: w, onFsync: onFsync, ops: make(chan diskOp, 4096), notify: make(chan struct{}, 1)}
 	d.wg.Add(1)
 	go d.loop()
 	return d
@@ -55,7 +57,11 @@ func (d *disk) loop() {
 				break drain
 			}
 		}
+		start := time.Now()
 		err := d.write(batch)
+		if d.onFsync != nil {
+			d.onFsync(time.Since(start), len(batch))
+		}
 		if err != nil {
 			d.err.Store(&err)
 		}

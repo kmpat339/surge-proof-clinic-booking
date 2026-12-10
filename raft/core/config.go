@@ -35,6 +35,15 @@ type Config struct {
 
 	// Logf, if set, receives debug logs (role changes, elections).
 	Logf func(format string, args ...any)
+
+	// OnFsync, if set, is called after every WAL sync with how long the write
+	// and fsync took and how many queued disk operations it covered (group
+	// commit). It runs on the disk goroutine and must be cheap.
+	OnFsync func(d time.Duration, ops int)
+	// OnCommit, if set, is called on the leader for each batch of appended
+	// entries once they commit, with the time from append to commit (own fsync
+	// plus replication to a majority). It runs on the event loop; keep it cheap.
+	OnCommit func(d time.Duration)
 }
 
 func (c Config) withDefaults() (Config, error) {
