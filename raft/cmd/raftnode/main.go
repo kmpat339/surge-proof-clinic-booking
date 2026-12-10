@@ -1,0 +1,170 @@
+// Command raftnode runs one server of the Raft slot store: a Raft node
+// (raft/core), the booking state machine (raft/booking), the batcher and fast
+// path (raft/replica), and the client HTTP API (raft/server).
+//
+// Every flag can also be set with the environment variable in brackets, so the
+// same binary runs from a shell, Docker, or an EC2 user-data script.
+//
+// A 3-node cluster on one machine:
+//
+//	raftnode -id n1 -data d1 -raft-listen :7101 -api-listen :7001 \
+//	  -raft-peers n1=127.0.0.1:7101,n2=127.0.0.1:7102,n3=127.0.0.1:7103 \
+//	  -api-peers  n1=127.0.0.1:7001,n2=127.0.0.1:7002,n3=127.0.0.1:7003
+//	(and the same for n2 and n3 with their own -id, -data and ports)
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
+	"time"
+
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/booking"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/core"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/replica"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/server"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/wire"
+)
+
+func main() {
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	if err := run(log); err != nil {
+		log.Error("raftnode stopped", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run(log *slog.Logger) error {
+	var (
+		id         = flag.String("id", env("RAFT_ID", ""), "this node's ID [RAFT_ID]")
+		raftPeers  = flag.String("raft-peers", env("RAFT_PEERS", ""), "id=host:port for every node's Raft port, comma-separated [RAFT_PEERS]")
+		apiPeers   = flag.String("api-peers", env("API_PEERS", ""), "id=host:port for every node's client API, comma-separated [API_PEERS]")
+		raftListen = flag.String("raft-listen", env("RAFT_LISTEN", ":7100"), "address for Raft traffic [RAFT_LISTEN]")
+		apiListen  = flag.String("api-listen", env("API_LISTEN", ":7000"), "address for the client API [API_LISTEN]")
+		dataDir    = flag.String("data", env("DATA_DIR", "./raft-data"), "directory for the write-ahead log [DATA_DIR]")
+		fsync      = flag.Bool("fsync", envBool("FSYNC", true), "fsync the WAL; never turn off in a real run [FSYNC]")
+		heartbeat  = flag.Duration("heartbeat", envDur("HEARTBEAT", 100*time.Millisecond), "leader heartbeat interval [HEARTBEAT]")
+		election   = flag.Duration("election-timeout", envDur("ELECTION_TIMEOUT", time.Second), "minimum election timeout [ELECTION_TIMEOUT]")
+		fastPath   = flag.Bool("fast-path", envBool("FAST_PATH", true), "answer losing holds and retries without consensus [FAST_PATH]")
+		maxBatch   = flag.Int("max-batch", envInt("MAX_BATCH", 0), "max commands per log entry (0 = default) [MAX_BATCH]")
+		inflight   = flag.Int("max-inflight-batches", envInt("MAX_INFLIGHT_BATCHES", 0), "max proposed-but-unapplied entries (0 = default) [MAX_INFLIGHT_BATCHES]")
+		preVote    = flag.Bool("prevote", envBool("PREVOTE", true), "Pre-Vote elections [PREVOTE]")
+		quorum     = flag.Bool("check-quorum", envBool("CHECK_QUORUM", true), "CheckQuorum and leader leases [CHECK_QUORUM]")
+	)
+	flag.Parse()
+
+	if *id == "" {
+		return errors.New("-id is required")
+	}
+	rp, err := wire.ParsePeers(*raftPeers)
+	if err != nil {
+		return fmt.Errorf("-raft-peers: %w", err)
+	}
+	ap, err := wire.ParsePeers(*apiPeers)
+	if err != nil {
+		return fmt.Errorf("-api-peers: %w", err)
+	}
+	if _, ok := rp[*id]; !ok {
+		return fmt.Errorf("-raft-peers does not include this node %q", *id)
+	}
+	for pid := range rp {
+		if _, ok := ap[pid]; !ok {
+			return fmt.Errorf("-api-peers is missing node %q", pid)
+		}
+	}
+
+	tr, err := core.NewTCPTransport(*id, *raftListen, rp)
+	if err != nil {
+		return fmt.Errorf("raft listener: %w", err)
+	}
+	defer tr.Close()
+
+	node, err := core.NewNode(core.Config{
+		ID: *id, Peers: wire.PeerIDs(rp), DataDir: *dataDir, Fsync: *fsync,
+		HeartbeatInterval: *heartbeat, ElectionTimeout: *election,
+		DisablePreVote: !*preVote, DisableCheckQuorum: !*quorum,
+		Logf: func(format string, args ...any) { log.Info(fmt.Sprintf(format, args...), "event", "raft") },
+	}, tr)
+	if err != nil {
+		return fmt.Errorf("start node: %w", err)
+	}
+	rep := replica.New(node, booking.NewFSM(), replica.Config{
+		MaxBatch: *maxBatch, MaxInflightBatches: *inflight, DisableFastPath: !*fastPath,
+	})
+
+	srv := server.New(rep, ap)
+	srv.Drops = tr.Dropped.Load
+	httpSrv := &http.Server{Addr: *apiListen, Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second}
+	httpErr := make(chan error, 1)
+	go func() { httpErr <- httpSrv.ListenAndServe() }()
+
+	log.Info("raftnode started", "id", *id, "raft", *raftListen, "api", *apiListen, "data", *dataDir,
+		"fsync", *fsync, "fast_path", *fastPath, "election_timeout", election.String(), "peers", wire.PeerIDs(rp))
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	var stopErr error
+	select {
+	case s := <-sig:
+		log.Info("shutting down", "signal", s.String())
+	case err := <-httpErr:
+		stopErr = fmt.Errorf("client API: %w", err)
+	case <-node.Done():
+		stopErr = fmt.Errorf("raft node stopped: %v", node.Err()) // e.g. the disk failed
+	}
+
+	// Stop taking requests, let in-flight ones finish, then stop Raft.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	httpSrv.Shutdown(ctx)
+	node.Stop()
+	rep.Stop()
+	if err := node.Err(); err != nil && stopErr == nil {
+		stopErr = err
+	}
+	return stopErr
+}
+
+func env(k, def string) string {
+	if v, ok := os.LookupEnv(k); ok {
+		return v
+	}
+	return def
+}
+
+func envBool(k string, def bool) bool {
+	if v, ok := os.LookupEnv(k); ok {
+		b, err := strconv.ParseBool(v)
+		if err == nil {
+			return b
+		}
+	}
+	return def
+}
+
+func envInt(k string, def int) int {
+	if v, ok := os.LookupEnv(k); ok {
+		n, err := strconv.Atoi(v)
+		if err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+func envDur(k string, def time.Duration) time.Duration {
+	if v, ok := os.LookupEnv(k); ok {
+		d, err := time.ParseDuration(v)
+		if err == nil {
+			return d
+		}
+	}
+	return def
+}
