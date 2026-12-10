@@ -9,9 +9,13 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore"
 	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore/dynamostore"
@@ -56,11 +60,45 @@ func main() {
 	logger.Info("slot store ready", "backend", backend)
 	s := &server{store: store}
 
+	r := newRouter(s, logger)
+
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+	srv := &http.Server{Addr: ":" + port, Handler: r, ReadHeaderTimeout: 5 * time.Second}
+
+	// ECS sends SIGTERM when it stops a task (deploys, scale-in, E5 faults). Stop taking
+	// new connections and let in-flight requests finish, instead of dropping them.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+
+	go func() {
+		logger.Info("booking service starting", "port", port)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("server stopped", "err", err)
+			os.Exit(1)
+		}
+	}()
+
+	<-ctx.Done()
+	logger.Info("shutting down: finishing in-flight requests")
+	// 20 s, under ECS's 30 s stop timeout, so the task exits on its own before SIGKILL
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logger.Error("shutdown", "err", err)
+	}
+}
+
+// newRouter wires the routes. Kept apart from main so tests can call it.
+func newRouter(s *server, logger *slog.Logger) *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
-	r.Use(gin.Recovery(), requestLog(logger)) // recover from panics, then log every request
+	r.Use(gin.Recovery(), requestLog(logger), metrics()) // recover from panics, log and count every request
 
 	r.GET("/health", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ok"}) })
+	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
 	r.GET("/clinics/:clinic/slots", s.listOpen)
 
 	// all hold routes live in one group, so a waiting-room check can be added
@@ -69,16 +107,7 @@ func main() {
 	holds.POST("", s.hold)
 	holds.POST("/confirm", s.confirm)
 	holds.POST("/release", s.release)
-
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
-	}
-	logger.Info("booking service starting", "port", port)
-	if err := r.Run(":" + port); err != nil {
-		logger.Error("server stopped", "err", err)
-		os.Exit(1)
-	}
+	return r
 }
 
 // newStore builds the slot store named by the STORE_BACKEND env var:
@@ -91,7 +120,9 @@ func main() {
 func newStore(ctx context.Context) (slotstore.Store, string, error) {
 	switch backend := os.Getenv("STORE_BACKEND"); backend {
 	case "", "memory":
-		return memstore.New(demoSlots()), "memory", nil
+		// demo size comes from the env, so load tests can ask for more slots (single task only)
+		clinics, perType := envInt("SEED_CLINICS", 3), envInt("SEED_SLOTS_PER_TYPE", 8)
+		return memstore.New(demoSlots(clinics, perType)), "memory", nil
 	case "dynamodb":
 		table := os.Getenv("TABLE_NAME")
 		if table == "" {
@@ -153,6 +184,7 @@ func (s *server) hold(c *gin.Context) {
 	c.Set("slot_id", req.SlotID)
 
 	h, err := s.store.Hold(c.Request.Context(), req.ClinicID, req.SlotID, req.PatientID, key)
+	recordOp("hold", "held", err)
 	if err != nil {
 		writeErr(c, err)
 		return
@@ -168,7 +200,9 @@ func (s *server) confirm(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := s.store.Confirm(c.Request.Context(), h); err != nil {
+	err := s.store.Confirm(c.Request.Context(), h)
+	recordOp("confirm", "booked", err)
+	if err != nil {
 		writeErr(c, err)
 		return
 	}
@@ -182,7 +216,9 @@ func (s *server) release(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := s.store.Release(c.Request.Context(), h); err != nil {
+	err := s.store.Release(c.Request.Context(), h)
+	recordOp("release", "released", err)
+	if err != nil {
 		writeErr(c, err)
 		return
 	}
@@ -240,15 +276,17 @@ func requestLog(logger *slog.Logger) gin.HandlerFunc {
 	}
 }
 
-// demoSlots builds sample slots for the in-memory store: 3 clinics x 2 types,
-// 8 slots each, every 15 minutes from 9:00 on Dec 14 2026. All start open.
-func demoSlots() []slotstore.Slot {
+// demoSlots builds sample slots for the in-memory store: clinics x 2 types, perType
+// slots each, every 15 minutes from 9:00 on Dec 14 2026. All start open.
+// The defaults (3 clinics, 8 per type = 48 slots) suit a demo; load tests set
+// SEED_CLINICS and SEED_SLOTS_PER_TYPE for more (e.g. 50 x 10 = 1,000 slots).
+func demoSlots(clinics, perType int) []slotstore.Slot {
 	day := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
 	var slots []slotstore.Slot
-	for c := 1; c <= 3; c++ {
+	for c := 1; c <= clinics; c++ {
 		for t, apptType := range []string{"covid-vaccine", "flu-shot"} {
-			for i := 0; i < 8; i++ {
-				start := day.Add(time.Duration(t*8+i) * 15 * time.Minute) // types get different times
+			for i := 0; i < perType; i++ {
+				start := day.Add(time.Duration(t*perType+i) * 15 * time.Minute) // types get different times
 				slots = append(slots, slotstore.Slot{
 					ClinicID: fmt.Sprintf("clinic-%d", c),
 					SlotID:   start.Format("2006-01-02T15:04"), // Go's layout for "YYYY-MM-DDTHH:MM"
@@ -260,4 +298,12 @@ func demoSlots() []slotstore.Slot {
 		}
 	}
 	return slots
+}
+
+// envInt reads a positive whole number from the environment, or returns def.
+func envInt(name string, def int) int {
+	if v, err := strconv.Atoi(os.Getenv(name)); err == nil && v > 0 {
+		return v
+	}
+	return def
 }
