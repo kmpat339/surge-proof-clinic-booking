@@ -76,6 +76,8 @@ type Report struct {
 	Leaders []LeaderChange `json:",omitempty"`
 	// TimeSeries is the run second by second (for failure charts).
 	TimeSeries []Second `json:",omitempty"`
+	// Costs prices each stage (when a cost model was given).
+	Costs []StageCost `json:",omitempty"`
 }
 
 // PrintFaults writes one line per fault with its recovery numbers.

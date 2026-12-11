@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/csv"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -350,3 +352,46 @@ func TestTransferLeaderMidRun(t *testing.T) {
 	}
 	t.Logf("transfer write gap %.3fs", f.LongestWriteGap)
 }
+
+// The demo workload is exactly the API's demo data, so seeding it into Raft
+// gives the smoke test the slots it expects, and runs pick real slot IDs.
+func TestDemoDatasetMatchesAPIDemoSlots(t *testing.T) {
+	d, err := DefaultDataset(Demo, "ignored")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := slotstore.DemoSlots(3, slotstore.DefaultTypes, 8)
+	if !reflect.DeepEqual(d.Slots(), want) || d.Size() != len(want) {
+		t.Fatalf("demo dataset differs from slotstore.DemoSlots: %d vs %d slots", d.Size(), len(want))
+	}
+	ids := map[string]bool{}
+	for _, s := range want {
+		ids[s.ClinicID+"/"+s.SlotID] = true
+	}
+	rng := rand.New(rand.NewSource(1))
+	for i := 0; i < 500; i++ {
+		c, s := d.pick(rng)
+		if !ids[c+"/"+s] {
+			t.Fatalf("pick returned %s/%s, which is not a demo slot", c, s)
+		}
+	}
+}
+
+// Cost arithmetic: a fixed-cost store and a per-request store over one stage.
+func TestPrice(t *testing.T) {
+	r := Report{Stages: []StageReport{{Stage: 1, Label: "x", Seconds: 3600, Bookings: 1000,
+		Ops: map[string]OpStats{
+			OpHold:   {Outcomes: map[string]int{OutOK: 1500, OutSlotTaken: 500, OutOverload: 99}},
+			OpBrowse: {Outcomes: map[string]int{OutOK: 3000}},
+		}}}}
+	ec2 := Price(r, CostModel{PerHour: 0.30, WindowHours: 4})[0]
+	if ec2.Writes != 2000 || ec2.Lists != 3000 || !near(ec2.Cost, 0.30) || !near(ec2.PerMBookings, 300) || !near(ec2.WindowIdle, 1.2) {
+		t.Fatalf("fixed cost: %+v", ec2)
+	}
+	dyn := Price(r, CostModel{PerMWrites: 0.625, PerMReads: 0.125, ReadsPerList: 2})[0]
+	if want := 2000*0.625/1e6 + 3000*2*0.125/1e6; !near(dyn.Cost, want) {
+		t.Fatalf("per-request cost %v, want %v", dyn.Cost, want)
+	}
+}
+
+func near(a, b float64) bool { return a-b < 1e-9 && b-a < 1e-9 }

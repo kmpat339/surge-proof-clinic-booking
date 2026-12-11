@@ -55,7 +55,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		apiURL    = fs.String("api", "", "api: booking API base URL")
 		table     = fs.String("table", os.Getenv("TABLE_NAME"), "dynamodb: table name [TABLE_NAME]")
 		endpoint  = fs.String("dynamo-endpoint", os.Getenv("DYNAMODB_ENDPOINT"), "dynamodb: endpoint (DynamoDB Local); empty = AWS")
-		workload  = fs.String("workload", loadgen.Spread, "spread | concentrated | hotslot")
+		workload  = fs.String("workload", loadgen.Spread, "spread | concentrated | hotslot | demo (the API's demo slots)")
 		runID     = fs.String("run-id", "lg"+time.Now().Format("0102-150405"), "prefix for this run's clinic IDs")
 		clinics   = fs.Int("clinics", 0, "override the workload's number of clinics")
 		slots     = fs.Int("slots", 0, "override the workload's slots per clinic")
@@ -76,6 +76,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		jsonPath  = fs.String("json", "", "run: write the full report as JSON")
 		seed      = fs.Int64("seed", 1, "random seed for the workload")
 		tsPath    = fs.String("timeseries", "", "run: write the run second by second as CSV (for failure charts)")
+		surge     = fs.String("surge", "", "open-loop surge: \"base,peak\" req/s, one -stage at each with no warmup, e.g. 500,30000 (use with -timeseries)")
+		costHour  = fs.Float64("cost-hourly", 0, "cost: USD per hour of the machines serving the store (e.g. 3 Raft nodes)")
+		costW     = fs.Float64("cost-mwrites", 0, "cost: USD per million writes (DynamoDB on-demand: 0.625)")
+		costR     = fs.Float64("cost-mreads", 0, "cost: USD per million read units (DynamoDB on-demand: 0.125)")
+		costRL    = fs.Float64("cost-reads-per-list", 1, "cost: read units one list costs")
+		window    = fs.Float64("window-hours", 0, "cost: also price a vaccine-release window of this many hours")
 		faults    faultList
 	)
 	fs.Var(&faults, "fault", "inject a fault during the run: kill-leader@30s, kill-follower@30s, isolate-leader@30s, heal@45s (repeatable; needs -nodes and raftnode -admin)")
@@ -160,7 +166,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	cfg := loadgen.Config{Data: ds, Mix: mix, Stage: *stage, Warmup: *warmup, Timeout: *timeout,
 		SLOP95: *sloP95, SLOErrors: *sloErr, NoStop: *noStop, Seed: *seed}
-	if *rates != "" {
+	if *surge != "" {
+		// A surge: a quiet stage at the base rate, then the peak at once. The
+		// time series shows how fast the store absorbs the jump.
+		if cfg.Rates, err = ints(*surge); err != nil || len(cfg.Rates) != 2 {
+			return fail("-surge: want \"base,peak\" req/s")
+		}
+		cfg.Warmup, cfg.NoStop = 0, true
+	} else if *rates != "" {
 		if cfg.Rates, err = ints(*rates); err != nil {
 			return fail("-rates: %v", err)
 		}
@@ -214,6 +227,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "stopped: %s\n", rep.StopReason)
 	}
 	rep.PrintFaults(stdout)
+	if *costHour > 0 || *costW > 0 || *costR > 0 {
+		m := loadgen.CostModel{PerHour: *costHour, PerMWrites: *costW, PerMReads: *costR, ReadsPerList: *costRL, WindowHours: *window}
+		rep.Costs = loadgen.Price(rep, m)
+		loadgen.PrintCosts(stdout, m, rep.Costs)
+	}
 	for _, w := range rep.Warnings() {
 		fmt.Fprintf(stdout, "WARNING: %s\n", w)
 	}
