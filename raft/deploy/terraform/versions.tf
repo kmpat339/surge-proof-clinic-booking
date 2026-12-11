@@ -18,7 +18,7 @@ provider "aws" {
     tags = {
       Project    = var.name
       Experiment = "E6"
-      ManagedBy  = "terraform (raft/deploy/terraform)"
+      ManagedBy  = "terraform raft/deploy/terraform"
     }
   }
 }
