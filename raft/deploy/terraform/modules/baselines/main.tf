@@ -38,13 +38,17 @@ resource "aws_dynamodb_table" "slots" {
     name = "slot_id"
     type = "S"
   }
+}
 
-  dynamic "warm_throughput" {
-    for_each = var.warm_write_units > 0 ? [1] : []
-    content {
-      write_units_per_second = var.warm_write_units
-      read_units_per_second  = max(12000, var.warm_write_units * 3)
-    }
+# Pre-warming (warm throughput) is set with the AWS CLI: the aws provider 5.x
+# has no warm_throughput block (it arrived in 6.x). Runs where terraform runs.
+data "aws_region" "here" {}
+
+resource "terraform_data" "warm" {
+  count            = var.dynamodb && var.warm_write_units > 0 ? 1 : 0
+  triggers_replace = [aws_dynamodb_table.slots[0].name, var.warm_write_units]
+  provisioner "local-exec" {
+    command = "aws dynamodb update-table --region ${data.aws_region.here.name} --table-name ${aws_dynamodb_table.slots[0].name} --warm-throughput WriteUnitsPerSecond=${var.warm_write_units},ReadUnitsPerSecond=${max(12000, var.warm_write_units * 3)}"
   }
 }
 
