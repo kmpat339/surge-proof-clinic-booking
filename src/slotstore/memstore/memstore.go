@@ -123,7 +123,7 @@ func (m *Store) Hold(ctx context.Context, clinicID, slotID, patientID, idempoten
 	// the original receipt with its original expiry and change nothing
 	mine := idempotencyKey != "" && s.HeldBy == patientID && m.holdKeys[k] == idempotencyKey
 	if mine && (s.Status == slotstore.StatusBooked || (s.Status == slotstore.StatusHeld && now.Before(s.HoldUntil))) {
-		return slotstore.Hold{ClinicID: clinicID, SlotID: slotID, PatientID: patientID, ExpiresAt: s.HoldUntil}, nil
+		return slotstore.Hold{ClinicID: clinicID, SlotID: slotID, PatientID: patientID, ExpiresAt: s.HoldUntil, Replayed: true}, nil
 	}
 	if !available(s, now) {
 		return slotstore.Hold{}, slotstore.ErrSlotTaken // someone else holds or booked it
