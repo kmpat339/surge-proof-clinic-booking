@@ -1,0 +1,2 @@
+# same version as the locustio/locust image run.sh and the Dockerfile use
+locust==2.47.0

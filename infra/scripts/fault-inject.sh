@@ -90,10 +90,11 @@ kill_tasks() {
     if [ "$mode" = stop ]; then
       aws ecs stop-task --cluster "$CLUSTER" --task "$arn" --reason "E5 fault injection $label" >/dev/null &
     else
-      # exact process name of the server binary (booking, or smoke before it exists),
-      # so neither the init process nor the exec agent is frozen
+      # pidof finds the server binary by name (booking, or smoke before it exists), so
+      # neither the init process nor the exec agent is frozen. (BusyBox's pkill -x matches
+      # the full path /booking, so "pkill -x booking" would silently freeze nothing.)
       aws ecs execute-command --cluster "$CLUSTER" --task "$arn" --container booking --interactive \
-        --command "sh -c 'pkill -STOP -x booking; pkill -STOP -x smoke; true'" >/dev/null 2>&1 &
+        --command "sh -c 'kill -STOP \$(pidof booking smoke)'" >/dev/null 2>&1 &
     fi
   done <<< "$victims"
   wait

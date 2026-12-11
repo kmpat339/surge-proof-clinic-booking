@@ -30,7 +30,14 @@ variable "allowed_cidrs" {
   default = ["0.0.0.0/0"]
 }
 
-# Who can open Grafana (:3000) and Prometheus (:9090) through the ALB.
+# Grafana and Prometheus are private; ./setup.sh grafana opens them with an SSM port-forward.
+# Backup if Learner Lab blocks that: true puts them behind the ALB (:3000/:9090) for operator_cidrs
+variable "monitoring_public" {
+  type    = bool
+  default = false
+}
+
+# Who can open Grafana/Prometheus through the ALB when monitoring_public is on.
 # ./setup.sh deploy fills in your current public IP when the settings don't set it
 variable "operator_cidrs" {
   type    = list(string)
@@ -94,6 +101,13 @@ variable "store_backend" {
     condition     = contains(["dynamodb", "raft"], var.store_backend)
     error_message = "store_backend must be \"dynamodb\" or \"raft\"."
   }
+}
+
+# E3 (Milena): how long a cached slot list lives, in ms, passed as CACHE_TTL_MS.
+# Empty = not set (the service's own default); 0 = no cache.
+variable "cache_ttl_ms" {
+  type    = string
+  default = ""
 }
 
 # Extra env vars for the booking container, e.g. { CACHE_TTL_MS = "1000" } (E3).
@@ -228,6 +242,20 @@ variable "grafana_image_tag" {
 variable "discovery_image_tag" {
   type    = string
   default = "latest"
+}
+
+# ------------------------------------------------------------ in-region load generator
+
+# Size of one Locust task (./setup.sh loadtest). One Locust process per vCPU sends roughly
+# 4-5k requests/s, so 2 vCPU covers the booking service at 8 tasks
+variable "loadgen_cpu" {
+  type    = number
+  default = 2048
+}
+
+variable "loadgen_memory" {
+  type    = number
+  default = 4096
 }
 
 # ------------------------------------------------------------ data

@@ -62,13 +62,18 @@ output "waiting_room_queue_url" {
   value = module.waiting_room.queue_url
 }
 
+output "monitoring_public" {
+  description = "false: Grafana/Prometheus are private, open them with ./setup.sh grafana"
+  value       = var.monitoring_public
+}
+
 output "grafana_url" {
-  description = "Login: admin / terraform output -raw grafana_admin_password"
-  value       = "http://${module.booking_service.alb_dns_name}:3000"
+  description = "Only with monitoring_public; otherwise ./setup.sh grafana opens http://localhost:3000"
+  value       = var.monitoring_public ? "http://${module.booking_service.alb_dns_name}:3000" : ""
 }
 
 output "prometheus_url" {
-  value = "http://${module.booking_service.alb_dns_name}:9090"
+  value = var.monitoring_public ? "http://${module.booking_service.alb_dns_name}:9090" : ""
 }
 
 output "grafana_admin_password" {
@@ -83,6 +88,28 @@ output "monitoring_service_name" {
 output "operator_cidrs" {
   description = "IPs that can open Grafana and Prometheus"
   value       = var.operator_cidrs
+}
+
+output "loadgen_task_family" {
+  description = "Used by ./setup.sh loadtest"
+  value       = module.loadgen.task_family
+}
+
+output "loadgen_security_group_id" {
+  value = module.loadgen.security_group_id
+}
+
+output "loadgen_log_group" {
+  value = module.loadgen.log_group_name
+}
+
+output "loadgen_bucket" {
+  description = "Where in-region runs upload their results"
+  value       = module.loadgen.bucket
+}
+
+output "public_subnet_ids" {
+  value = module.network.public_subnet_ids
 }
 
 output "dashboard_url" {

@@ -75,7 +75,7 @@ func (a *App) status(ctx context.Context) error {
 	ui.Header("Endpoints")
 	rows2 := [][2]string{
 		{"booking API", str(outs, "alb_url")},
-		{"Grafana", str(outs, "grafana_url") + sDim.Render("   user admin")},
+		{"Grafana, Prometheus", monitoringWhere(outs)},
 	}
 	if a.opts.secrets {
 		rows2 = append(rows2, [2]string{"Grafana password", str(outs, "grafana_admin_password")})
@@ -83,11 +83,12 @@ func (a *App) status(ctx context.Context) error {
 		rows2 = append(rows2, [2]string{"Grafana password", sDim.Render("hidden: ./setup.sh status --secrets")})
 	}
 	rows2 = append(rows2,
-		[2]string{"Prometheus", str(outs, "prometheus_url")},
 		[2]string{"CloudWatch", str(outs, "dashboard_url")},
 		[2]string{"logs", str(outs, "log_group")},
-		[2]string{"open to", strings.Join(strList(outs, "operator_cidrs"), ", ")},
 	)
+	if monitoringPublic(outs) {
+		rows2 = append(rows2, [2]string{"open to", strings.Join(strList(outs, "operator_cidrs"), ", ")})
+	}
 	ui.KV(rows2)
 
 	ui.Header("Data")
@@ -101,6 +102,7 @@ func (a *App) status(ctx context.Context) error {
 		{"DynamoDB", strings.Join(sortStrings(names), ", ")},
 		{"Redis", str(outs, "redis_address")},
 		{"waiting room", str(outs, "waiting_room_queue_url")},
+		{"last seed", a.seedLine()},
 	})
 
 	a.statusSettings()
@@ -238,4 +240,20 @@ func sortStrings(s []string) []string {
 		}
 	}
 	return s
+}
+
+// monitoringWhere says how to open Grafana and Prometheus.
+func monitoringWhere(outs map[string]tfOutput) string {
+	if monitoringPublic(outs) {
+		return str(outs, "grafana_url") + ", " + str(outs, "prometheus_url") + sDim.Render("   (public backup mode, your IP only; user admin)")
+	}
+	return "private: ./setup.sh grafana opens them on localhost:3000 / :9090" + sDim.Render("   (user admin)")
+}
+
+func (a *App) seedLine() string {
+	s, ok := a.lastSeed()
+	if !ok {
+		return sDim.Render("not seeded from this laptop: ./setup.sh seed")
+	}
+	return fmt.Sprintf("%s (%s)", s, s.SeededUTC)
 }

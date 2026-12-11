@@ -72,16 +72,17 @@ resource "aws_vpc_security_group_ingress_rule" "redis_from_booking" {
   description                  = "Redis from booking tasks"
 }
 
-# ---- monitoring (Prometheus + Grafana on Fargate), reached through the ALB
+# ---- monitoring (Prometheus + Grafana on Fargate)
 #
-#   operator_cidrs --3000/9090--> alb --3000/9090--> monitoring --container_port--> booking (/metrics)
+#   private (default): laptop --SSM port-forward--> monitoring --container_port--> booking (/metrics)
+#   monitoring_public: operator_cidrs --3000/9090--> alb --3000/9090--> monitoring
 
 locals {
   monitoring_ports = { grafana = 3000, prometheus = 9090 }
   # one rule per (port, operator CIDR)
-  operator_rules = { for pair in setproduct(keys(local.monitoring_ports), var.operator_cidrs) :
+  operator_rules = var.monitoring_public ? { for pair in setproduct(keys(local.monitoring_ports), var.operator_cidrs) :
     "${pair[0]}-${pair[1]}" => { port = local.monitoring_ports[pair[0]], cidr = pair[1], name = pair[0] }
-  }
+  } : {}
 }
 
 resource "aws_security_group" "monitoring" {
@@ -104,7 +105,7 @@ resource "aws_vpc_security_group_ingress_rule" "alb_monitoring" {
 }
 
 resource "aws_vpc_security_group_egress_rule" "alb_to_monitoring" {
-  for_each                     = local.monitoring_ports
+  for_each                     = var.monitoring_public ? local.monitoring_ports : {}
   security_group_id            = aws_security_group.alb.id
   referenced_security_group_id = aws_security_group.monitoring.id
   from_port                    = each.value
@@ -114,7 +115,7 @@ resource "aws_vpc_security_group_egress_rule" "alb_to_monitoring" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "monitoring_from_alb" {
-  for_each                     = local.monitoring_ports
+  for_each                     = var.monitoring_public ? local.monitoring_ports : {}
   security_group_id            = aws_security_group.monitoring.id
   referenced_security_group_id = aws_security_group.alb.id
   from_port                    = each.value
@@ -123,7 +124,7 @@ resource "aws_vpc_security_group_ingress_rule" "monitoring_from_alb" {
   description                  = "${each.key} from the ALB"
 }
 
-# ECS API (discovery), CloudWatch (Grafana), ECR, and scraping the booking tasks
+# ECS API (discovery), CloudWatch (Grafana), SSM (port-forward), ECR, and scraping the booking tasks
 resource "aws_vpc_security_group_egress_rule" "monitoring_all" {
   security_group_id = aws_security_group.monitoring.id
   cidr_ipv4         = "0.0.0.0/0"

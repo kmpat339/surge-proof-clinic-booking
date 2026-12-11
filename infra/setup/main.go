@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -25,6 +26,10 @@ Modes
   (none)          welcome screen: pick what to do
   deploy          create the stack, or update only what changed on a running one
   status          what is running, versions, URLs, settings, cost
+  grafana         open Grafana and Prometheus on localhost (private port-forward; Enter closes it)
+  seed            wipe the slot table and fill it with open slots (do it after a deploy and before each run)
+  loadtest ARGS   run a Locust test from inside AWS; ARGS are locust/run.sh's (--name, --shape, -e ...),
+                  --host defaults to the ALB; results land in results/local/ like a laptop run
   settings        change settings (saved in infra/terraform/clinic.auto.tfvars.json)
   creds           paste a new Learner Lab session (AWS Details → AWS CLI)
   tasks N         E1: run exactly N booking tasks, wait until all are healthy
@@ -38,6 +43,10 @@ Options
   --set NAME=VALUE   deploy/settings: change a setting first (repeatable), e.g.
                      --set autoscaling_enabled=true --set health_check_interval=10
   --secrets          status: show the Grafana admin password
+  --clinics N        seed: clinics (default: the last seed, or 3)
+  --types LIST       seed: appointment types, comma-separated (default covid-vaccine,flu-shot)
+  --slots-per-type M seed: slots per type, per clinic (default: the last seed, or 8)
+  --table NAME       seed: a table other than the deployed one (e.g. DynamoDB Local with DYNAMODB_ENDPOINT)
   --help, -h         this text
 
 Files (gitignored)
@@ -54,6 +63,10 @@ type options struct {
 	smoke   bool
 	secrets bool
 	sets    []string
+
+	// seed
+	clinics, slotsPerType int
+	types, table          string
 }
 
 func parse(argv []string) (options, error) {
@@ -79,8 +92,30 @@ func parse(argv []string) (options, error) {
 			o.sets = append(o.sets, argv[i])
 		case strings.HasPrefix(a, "--set="):
 			o.sets = append(o.sets, strings.TrimPrefix(a, "--set="))
-		case o.mode == "fault":
-			o.args = append(o.args, a) // everything after "fault" belongs to fault-inject.sh
+		case a == "--clinics" || a == "--slots-per-type" || a == "--types" || a == "--table":
+			if i+1 >= len(argv) {
+				return o, fmt.Errorf("%s needs a value", a)
+			}
+			i++
+			v := argv[i]
+			switch a {
+			case "--types":
+				o.types = strings.ReplaceAll(v, " ", "")
+			case "--table":
+				o.table = v
+			default:
+				n, err := strconv.Atoi(v)
+				if err != nil || n < 1 {
+					return o, fmt.Errorf("%s needs a whole number of 1 or more", a)
+				}
+				if a == "--clinics" {
+					o.clinics = n
+				} else {
+					o.slotsPerType = n
+				}
+			}
+		case o.mode == "fault" || o.mode == "loadtest":
+			o.args = append(o.args, a) // everything after the mode belongs to fault-inject.sh / run.sh
 		case strings.HasPrefix(a, "-"):
 			return o, fmt.Errorf("unknown option %s", a)
 		case o.mode == "":
@@ -90,7 +125,7 @@ func parse(argv []string) (options, error) {
 		}
 	}
 	switch o.mode {
-	case "", "help", "deploy", "status", "settings", "creds", "tasks", "fault", "destroy":
+	case "", "help", "deploy", "status", "grafana", "seed", "loadtest", "settings", "creds", "tasks", "fault", "destroy":
 		return o, nil
 	}
 	return o, fmt.Errorf("unknown mode %q", o.mode)
@@ -170,6 +205,15 @@ func (a *App) runMode(ctx context.Context, mode string, args []string) error {
 		return a.full(ctx, "deploy", a.deploy)
 	case "status":
 		return a.status(ctx)
+	case "grafana":
+		return a.grafana(ctx)
+	case "seed":
+		return a.seed(ctx)
+	case "loadtest":
+		if len(args) == 0 {
+			return errors.New("usage: ./setup.sh loadtest --name NAME [--shape step|spike|ramp] [run.sh options]; locust/README.md has examples")
+		}
+		return a.full(ctx, "loadtest", func(ctx context.Context) error { return a.loadtest(ctx, args) })
 	case "settings":
 		if len(a.opts.sets) > 0 || !a.ui.TTY() {
 			if err := a.applySets(a.opts.sets); err != nil {
@@ -257,6 +301,8 @@ func (a *App) welcome(ctx context.Context) error {
 		menu := huh.NewSelect[string]().Title("What do you want to do?").Options(
 			huh.NewOption("Deploy or update", "deploy"),
 			huh.NewOption("Status: what's running, URLs, cost", "status"),
+			huh.NewOption("Seed / reset the slot table", "seed"),
+			huh.NewOption("Open Grafana and Prometheus (private port-forward)", "grafana"),
 			huh.NewOption("Change settings", "settings"),
 			huh.NewOption("Experiments: set booking task count (E1)", "tasks"),
 			huh.NewOption("Experiments: inject a fault (E5)", "fault"),

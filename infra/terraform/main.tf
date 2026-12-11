@@ -22,13 +22,14 @@ locals {
 }
 
 module "network" {
-  source         = "./modules/network"
-  name           = var.project
-  region         = var.aws_region
-  vpc_cidr       = var.vpc_cidr
-  allowed_cidrs  = var.allowed_cidrs
-  operator_cidrs = var.operator_cidrs
-  container_port = var.container_port
+  source            = "./modules/network"
+  name              = var.project
+  region            = var.aws_region
+  vpc_cidr          = var.vpc_cidr
+  allowed_cidrs     = var.allowed_cidrs
+  operator_cidrs    = var.operator_cidrs
+  monitoring_public = var.monitoring_public
+  container_port    = var.container_port
 }
 
 module "ecr" {
@@ -101,6 +102,8 @@ module "booking_service" {
       REDIS_ADDR             = module.cache.address
       WAITING_ROOM_QUEUE_URL = module.waiting_room.queue_url
     },
+    # E3: the slot-list cache lifetime, only when set (the service keeps its own default otherwise)
+    var.cache_ttl_ms == "" ? {} : { CACHE_TTL_MS = var.cache_ttl_ms },
     var.extra_env,
   )
 
@@ -131,6 +134,7 @@ module "monitoring" {
   private_subnet_ids = module.network.private_subnet_ids
   security_group_id  = module.network.monitoring_security_group_id
   alb_arn            = module.booking_service.alb_arn
+  public             = var.monitoring_public
   role_arn           = data.aws_iam_role.lab_role.arn
   log_retention_days = var.log_retention_days
 
@@ -140,6 +144,18 @@ module "monitoring" {
   prometheus_image = "${module.ecr.repository_urls["${var.project}-prometheus"]}:${var.prometheus_image_tag}"
   grafana_image    = "${module.ecr.repository_urls["${var.project}-grafana"]}:${var.grafana_image_tag}"
   discovery_image  = "${module.ecr.repository_urls["${var.project}-discovery"]}:${var.discovery_image_tag}"
+}
+
+module "loadgen" {
+  source             = "./modules/loadgen"
+  name               = var.project
+  region             = var.aws_region
+  vpc_id             = module.network.vpc_id
+  image              = "${module.ecr.repository_urls["${var.project}-loadgen"]}:latest"
+  role_arn           = data.aws_iam_role.lab_role.arn
+  log_retention_days = var.log_retention_days
+  cpu                = var.loadgen_cpu
+  memory             = var.loadgen_memory
 }
 
 module "dashboard" {

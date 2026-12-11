@@ -7,10 +7,10 @@ What the infrastructure (`infra/`) expects from the booking service, and what it
 | | |
 |---|---|
 | Image | `Dockerfile` at the **repo root**, built from the repo root. Until it exists, `./setup.sh deploy` runs the smoke-test server (`infra/smoke`) as a placeholder |
-| Base image and binary | Alpine-based (not distroless), server binary named `booking`. The E5 freeze fault runs `pkill -STOP -x booking` inside the task through ECS Exec |
+| Base image and binary | Alpine-based (not distroless), server binary named `booking`. The E5 freeze fault runs `kill -STOP $(pidof booking)` inside the task through ECS Exec |
 | Listen on | `0.0.0.0:$PORT` (8080). Not `localhost`, or the ALB can't reach it |
 | `GET /health` | `200` while the process can serve requests. Keep it cheap and **don't call DynamoDB or Redis from it**: if Redis blips, the ALB would pull every task at once |
-| `GET /metrics` | Prometheus metrics, scraped from every task every 5 s (names below) |
+| `GET /metrics` | Prometheus metrics, scraped from every task every 5 s inside the VPC (names below). The public ALB answers `/metrics` with 404 |
 | `SIGTERM` | Stop accepting, finish in-flight requests, exit. ECS sends SIGKILL after `booking_stop_timeout` (30 s by default) |
 | Logs | One JSON line per request to stdout (request id, clinic, slot, patient, idempotency key, outcome, latency). They land in CloudWatch log group `/ecs/clinic-booking` |
 | Architecture | linux/amd64 (`./setup.sh` builds with `--platform linux/amd64`) |
@@ -26,6 +26,7 @@ Environment variables on every task (`terraform -chdir=infra/terraform output bo
 | `TABLE_NAME` | `clinic-slots` | | Khush |
 | `HOLD_MODE` | `conditional` (default), `naive`, `lock` | `./setup.sh deploy --set hold_mode=naive` | Khush (E2) |
 | `STORE_BACKEND` | `dynamodb` or `raft` | `--set store_backend=raft` | Khush / Nishit (E6) |
+| `CACHE_TTL_MS` | `1000` (only when `cache_ttl_ms` is set) | `./setup.sh deploy --set cache_ttl_ms=1000` | Milena (E3) |
 | `REDIS_ADDR` | `clinic-redis.xxxx.cache.amazonaws.com:6379` | | Milena |
 | `WAITING_ROOM_QUEUE_URL` | `https://sqs.us-east-1.amazonaws.com/<acct>/clinic-waiting-room` | | Milena |
 
@@ -39,7 +40,7 @@ Prometheus scrapes `/metrics` on each task. The Grafana dashboard (`infra/monito
 |---|---|---|---|
 | `http_requests_total` | counter | `method`, `endpoint` (route pattern, e.g. `POST /holds`, never the raw path), `status` | Khush |
 | `http_request_duration_seconds` | histogram | `method`, `endpoint` | Khush |
-| `booking_operations_total` | counter | `op` (`hold`, `confirm`, `release`), `outcome` (`booked`, `slot_taken`, `hold_expired`, `patient_has_hold`, `duplicate`, `not_found`, `error`) | Khush |
+| `booking_operations_total` | counter | `op` (`hold`, `confirm`, `release`), `outcome`: success is `held` / `booked` / `released`; failures are `slot_taken`, `patient_has_hold`, `hold_expired`, `not_found`, `error` | Khush |
 | `cache_requests_total` | counter | `result` (`hit`, `miss`) | Milena |
 | `go_*`, `process_*` | | | the Go client's defaults (per-task CPU comes from `process_cpu_seconds_total`) |
 

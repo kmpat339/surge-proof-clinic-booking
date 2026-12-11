@@ -23,6 +23,11 @@ variable "container_port" {
   description = "Port the booking tasks listen on"
 }
 
+variable "monitoring_public" {
+  type        = bool
+  description = "Open the ALB to Grafana/Prometheus (backup access); false = private"
+}
+
 variable "operator_cidrs" {
   type        = list(string)
   description = "CIDRs allowed to reach Grafana (3000) and Prometheus (9090) through the ALB"
