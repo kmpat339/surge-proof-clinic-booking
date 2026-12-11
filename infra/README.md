@@ -44,6 +44,7 @@ Everything goes through one command at the repository root, `./setup.sh` (a Go w
 ```bash
 ./setup.sh            # welcome screen: deploy, status, settings, experiments, credentials, destroy
 ./setup.sh deploy     # create the stack, or update only what changed
+./setup.sh seed       # fill (or reset) the slot table: --clinics N --slots-per-type M [--types a,b]
 ./setup.sh status     # what runs, versions, URLs, settings, cost (--secrets shows the Grafana password)
 ./setup.sh destroy    # end of session: NAT, Redis and the ALB bill by the hour
 ./setup.sh --help     # every mode and option
@@ -58,6 +59,8 @@ Keys: `↑ ↓ pgup pgdn` (or the mouse wheel) scroll the log, `f` follows the n
 Deploy has eight steps: preflight, Terraform init, image repositories, images, plan, apply, rollout, verify. The plan step lists what Terraform will create, update, replace or delete per module and asks before applying (`--yes` skips the question). Verify checks the API, the smoke test (DynamoDB, Redis, SQS from inside a task), Prometheus targets and Grafana. Every step's full output is in `.clinic/logs/<mode>.log`.
 
 **Updates.** On a running stack, `./setup.sh deploy` rebuilds every image but pushes only those whose code changed (same code gives the same image id), so an unchanged service keeps its tasks: a booking change never restarts Grafana. Booking tasks are replaced **one at a time** (start one new task, wait until the ALB marks it healthy, stop one old task, repeat), so capacity never drops; a version that never gets healthy is rolled back automatically. That takes ~2-3 minutes per task; `--fast` replaces them all together. A first deploy takes about 10 minutes, most of it ElastiCache and the NAT gateway.
+
+**Seeding.** A fresh deploy's DynamoDB table is empty. `./setup.sh seed` runs Khush's `src/seed` against the deployed table (it wipes it first, so it is also the reset between runs) and saves the size in `.clinic/seed.json`, which `locust/run.sh` reads so the load test asks for slots that exist. Deploy notices an empty table and offers to seed it. `./setup.sh status` shows the last seed.
 
 **Settings** live in `infra/terraform/clinic.auto.tfvars.json` (gitignored), which Terraform loads by itself. Change them with `./setup.sh settings` (menu) or `./setup.sh deploy --set NAME=VALUE`.
 

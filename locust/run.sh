@@ -16,6 +16,9 @@
 #   --processes N       Locust worker processes on this machine (default 1; -1 = one per core)
 #   -e KEY=VALUE        any other setting (README.md lists them), repeatable
 #
+# The slot table's size (SEED_CLINICS, SEED_SLOTS_PER_TYPE, SEED_TYPES) comes from the last
+# ./setup.sh seed (.clinic/seed.json); -e overrides it.
+#
 # Results folder: locust_stats.csv, locust_stats_history.csv, locust_failures.csv,
 # report.html, history/*.jsonl (one line per request), stages.csv, steps.csv and
 # summary.json (step shape), locust.log, run.json (the exact settings of this run).
@@ -37,7 +40,7 @@ while [ $# -gt 0 ]; do
     --workload) workload="$2"; shift 2 ;;
     --processes) processes="$2"; shift 2 ;;
     -e) extra+=("$2"); shift 2 ;;
-    -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option $1 (--help lists them)" >&2; exit 2 ;;
   esac
 done
@@ -51,8 +54,22 @@ started="$(date -u +%Y%m%dT%H%M%SZ)"
 out="$REPO/results/local/$name-$started"
 mkdir -p "$out/history"
 
+# the slot table's size from the last ./setup.sh seed, unless -e sets it: the test must
+# ask for clinics, types and slots that exist
+seedenv=()
+seedfile="$REPO/.clinic/seed.json"
+seedval() {  # "key": "text" or "key": 123
+  sed -n -e "s/^ *\"$1\": *\"\([^\"]*\)\".*/\1/p" -e "s/^ *\"$1\": *\([0-9][0-9]*\).*/\1/p" "$seedfile" | head -1
+}
+if [ -f "$seedfile" ]; then
+  [[ " ${extra[*]} " == *" SEED_CLINICS="* ]] || seedenv+=("SEED_CLINICS=$(seedval clinics)")
+  [[ " ${extra[*]} " == *" SEED_SLOTS_PER_TYPE="* ]] || seedenv+=("SEED_SLOTS_PER_TYPE=$(seedval slots_per_type)")
+  [[ " ${extra[*]} " == *" SEED_TYPES="* ]] || seedenv+=("SEED_TYPES=$(seedval types)")
+  echo "slot table seeded with: ${seedenv[*]} (from .clinic/seed.json)"
+fi
+
 # settings every worker reads (clinic/config.py, clinic/shapes.py)
-envs=("SHAPE=$shape" "WORKLOAD=$workload" "HISTORY_DIR=$out/history" "RESULTS_DIR=$out" "${extra[@]}")
+envs=("SHAPE=$shape" "WORKLOAD=$workload" "HISTORY_DIR=$out/history" "RESULTS_DIR=$out" "${seedenv[@]}" "${extra[@]}")
 
 args=(--headless --host "$host" --csv "$out/locust" --csv-full-history --html "$out/report.html" --only-summary)
 if [ "$processes" != 1 ]; then

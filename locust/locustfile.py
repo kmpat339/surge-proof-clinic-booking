@@ -14,6 +14,7 @@ Load shape: SHAPE=step|spike|ramp (clinic/shapes.py). Everything else: clinic/co
 and README.md for the full list.
 """
 
+import itertools
 import os
 import random
 import uuid
@@ -53,8 +54,17 @@ def _close_history(**_):
 
 def pick_clinic_and_type():
     if CFG.workload == "concentrated":
-        return "clinic-1", "covid-vaccine"  # one vaccine at one clinic: the 2021 rush
-    return f"clinic-{random.randint(1, CFG.seed_clinics)}", random.choice(config.APPT_TYPES)
+        return "clinic-1", CFG.seed_types[0]  # one vaccine at one clinic: the 2021 rush
+    return f"clinic-{random.randint(1, CFG.seed_clinics)}", random.choice(CFG.seed_types)
+
+
+# history "client" numbers: unique across Locust processes (pid in the high digits),
+# one per simulated user, so Porcupine can order each client's operations
+_clients = itertools.count(1)
+
+
+def next_client_id():
+    return os.getpid() * 1_000_000 + next(_clients)
 
 
 class _Base(FastHttpUser):
@@ -66,9 +76,13 @@ class _Base(FastHttpUser):
     cfg = CFG
     history = HISTORY
 
+    def on_start(self):
+        self.client_id = next_client_id()
+
 
 class Patient(_Base):
     def on_start(self):
+        super().on_start()
         self.new_patient()
 
     def new_patient(self):
@@ -99,7 +113,7 @@ class Patient(_Base):
         if not ids:
             # nothing open (a concentrated rush): click a slot that was open a moment ago,
             # which keeps the contention on the store instead of the run going quiet
-            ids = config.seed_slot_ids(CFG.seed_slots_per_type, appt_type)
+            ids = config.seed_slot_ids(CFG.seed_slots_per_type, appt_type, CFG.seed_types)
         slot = random.choice(ids)
         receipt, _, _ = api.hold(self, clinic, slot, self.patient, key=f"k-{uuid.uuid4().hex}")
         if receipt:

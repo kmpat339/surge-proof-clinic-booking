@@ -471,8 +471,34 @@ func (a *App) verifyAPI(ctx context.Context, api string) {
 		return
 	}
 	a.ui.OK("booking API lists %d open covid-vaccine slots at clinic-1", len(slots))
-	if _, err := getBody(ctx, api+"/metrics"); err != nil {
-		a.ui.Warn("the booking service has no /metrics yet: Grafana's booking panels stay empty (infra/deploy-contract.md)")
+	if len(slots) == 0 {
+		a.offerSeed(ctx)
+	}
+}
+
+// offerSeed: a fresh deploy has an empty table. Seed it now with the last (or the
+// demo) size, if a person says so; --yes and plain runs only say how.
+func (a *App) offerSeed(ctx context.Context) {
+	a.ui.Warn("the slot table is empty: nothing can be booked until it is seeded")
+	if a.opts.yes || !a.ui.TTY() {
+		a.ui.Info("seed it with: ./setup.sh seed --clinics 3 --slots-per-type 8")
+		return
+	}
+	size := seedSize{Clinics: 3, Types: defaultTypes, SlotsPerType: 8}
+	if last, ok := a.lastSeed(); ok {
+		size = last
+	}
+	outs, err := a.outputs(ctx)
+	if err != nil {
+		return
+	}
+	size.Table = str(outs, "table_name")
+	if a.ui.Confirm(fmt.Sprintf("Seed %s now with %s? (./setup.sh seed for another size)", size.Table, size)) != nil {
+		a.ui.Info("not seeded; later: ./setup.sh seed")
+		return
+	}
+	if err := a.runSeed(ctx, size); err != nil {
+		a.ui.Err("seed failed: %v", err)
 	}
 }
 

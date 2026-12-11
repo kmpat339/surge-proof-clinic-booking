@@ -14,20 +14,35 @@ from clinic.history import History
 
 class SeedSlots(unittest.TestCase):
     def test_matches_the_services_demo_seed(self):
-        # src/api/main.go demoSlots: 9:00 on Dec 14 2026, every 15 min, flu-shot after covid's block
+        # slotstore.DemoSlots: 9:00 on Dec 14 2026, every 15 min, flu-shot after covid's block
         self.assertEqual(config.seed_slot_ids(8, "covid-vaccine")[:2], ["2026-12-14T09:00", "2026-12-14T09:15"])
         self.assertEqual(config.seed_slot_ids(8, "flu-shot")[0], "2026-12-14T11:00")
         self.assertEqual(len(config.seed_slot_ids(10, "flu-shot")), 10)
 
+    def test_custom_types_get_their_own_block(self):
+        types = ("covid-vaccine", "flu-shot", "checkup")
+        self.assertEqual(config.seed_slot_ids(4, "checkup", types)[0], "2026-12-14T11:00")  # after 2 x 4 slots
+
 
 class Outcomes(unittest.TestCase):
-    def test_success_and_error_names(self):
-        self.assertEqual(api._outcome("hold", 201, {}), "held")
-        self.assertEqual(api._outcome("confirm", 200, {"status": "booked"}), "booked")
-        self.assertEqual(api._outcome("hold", 409, {"error": "slot_taken"}), "slot_taken")
-        self.assertEqual(api._outcome("confirm", 410, {"error": "hold_expired"}), "hold_expired")
-        self.assertEqual(api._outcome("hold", 0, None), "no_response")
-        self.assertEqual(api._outcome("hold", 503, None), "http_503")
+    def test_raft_history_outcome_names(self):
+        # the outcome words of raft/history, so raftcheck and Porcupine read Locust runs
+        self.assertEqual(api.outcome(201, {}), "ok")
+        self.assertEqual(api.outcome(200, {"status": "booked"}), "ok")
+        self.assertEqual(api.outcome(409, {"error": "slot_taken"}), "slot_taken")
+        self.assertEqual(api.outcome(409, {"error": "patient_has_hold"}), "patient_has_hold")
+        self.assertEqual(api.outcome(404, {"error": "slot_not_found"}), "not_found")
+        self.assertEqual(api.outcome(410, {"error": "hold_expired"}), "hold_expired")
+        self.assertEqual(api.outcome(0, None), "unknown", "no answer: may or may not have happened")
+        self.assertEqual(api.outcome(503, None), "unknown")
+        self.assertEqual(api.outcome(429, None), "busy")
+        self.assertEqual(api.outcome(400, {"error": "bad"}), "error")
+
+    def test_go_times_to_unix_nanoseconds(self):
+        self.assertEqual(api.to_ns("2026-12-10T20:40:48.910577123Z"), 1796935248910577123)
+        self.assertEqual(api.to_ns("2026-12-10T20:40:48Z"), 1796935248000000000)
+        self.assertEqual(api.to_ns("2026-12-10T20:40:48.5+00:00"), 1796935248500000000)
+        self.assertEqual(api.to_ns(None), 0)
 
 
 class FakeResponse:
@@ -56,8 +71,12 @@ class FakeUser:
 
     def __init__(self, script, history):
         self.script, self.sent, self.history = list(script), [], history
-        self.cfg = config.Config(3, 8, "spread", 0, 0, 3, 0.001, 0.002, 5, "", "")
+        self.cfg = config.Config(seed_clinics=3, seed_slots_per_type=8, seed_types=("covid-vaccine", "flu-shot"),
+                                 workload="spread", think_min=0, think_max=0, max_retries=3, backoff_base=0.001,
+                                 backoff_max=0.002, request_timeout=5, history_dir="", history_list_open=False,
+                                 results_dir="")
         self.client = self
+        self.client_id = 7
 
     def request(self, method, path, name, data, headers, catch_response):
         self.sent.append((method, path, headers.get("Idempotency-Key"), data))
@@ -75,14 +94,19 @@ class Retries(unittest.TestCase):
         return [json.loads(l) for l in open(path)]
 
     def test_timeouts_and_5xx_are_retried_with_the_same_key(self):
-        receipt = {"clinic_id": "clinic-1", "slot_id": "s", "patient_id": "p", "expires_at": "x"}
+        receipt = {"clinic_id": "clinic-1", "slot_id": "s", "patient_id": "p", "expires_at": "2026-12-10T20:40:48Z"}
         u = FakeUser([(0, None), (503, None), (201, receipt)], self.history)
         got, status, _ = api.hold(u, "clinic-1", "s", "p", key="k-1")
         self.assertEqual((got, status), (receipt, 201))
         self.assertEqual({k for _, _, k, _ in u.sent}, {"k-1"}, "every retry must reuse the key")
         (line,) = self.lines()
-        self.assertEqual((line["op"], line["outcome"], line["attempts"], line["key"]), ("hold", "held", 3, "k-1"))
-        self.assertLessEqual(line["t_start"], line["t_end"])
+        self.assertEqual((line["op"], line["outcome"], line["attempts"], line["key"]), ("hold", "ok", 3, "k-1"))
+        # raft/history fields: client, unix-nanosecond start/end, the receipt's expiry
+        self.assertEqual(line["client"], 7)
+        self.assertLessEqual(line["start"], line["end"])
+        self.assertGreater(line["start"], 10**18)
+        self.assertEqual(line["expires_at"], 1796935248000000000)
+        self.assertEqual((line["clinic"], line["slot"], line["patient"]), ("clinic-1", "s", "p"))
 
     def test_409_is_an_answer_not_an_error(self):
         u = FakeUser([(409, {"error": "slot_taken"})], self.history)
@@ -94,7 +118,7 @@ class Retries(unittest.TestCase):
         u = FakeUser([(503, None)] * 4, self.history)
         self.assertEqual(api.hold(u, "c", "s", "p", key="k")[1], 503)
         self.assertEqual(len(u.sent), 4)  # first try + 3 retries
-        self.assertEqual(self.lines()[0]["outcome"], "http_503")
+        self.assertEqual(self.lines()[0]["outcome"], "unknown")
 
     def test_400_is_never_retried(self):
         u = FakeUser([(400, {"error": "bad"})], self.history)
