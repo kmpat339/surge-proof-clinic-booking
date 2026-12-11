@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 )
 
 // The write-ahead log (WAL) is how a node survives a crash. Raft's safety
@@ -88,6 +90,8 @@ type WAL struct {
 	size     int64     // bytes in the active segment
 	hs       HardState // last hard state written, repeated at the top of each new segment
 	scratch  encoder
+	// syncDelay is added to every fsync (experiments only: a fail-slow disk).
+	syncDelay atomic.Int64
 }
 
 type walSegment struct {
@@ -495,6 +499,9 @@ func (w *WAL) flushSync() error {
 	}
 	if !w.doFsync {
 		return nil
+	}
+	if d := w.syncDelay.Load(); d > 0 {
+		time.Sleep(time.Duration(d)) // experiments: a fail-slow disk
 	}
 	return dataSync(w.f)
 }

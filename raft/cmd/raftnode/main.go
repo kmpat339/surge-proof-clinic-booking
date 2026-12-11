@@ -25,6 +25,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -47,30 +49,31 @@ func main() {
 
 func run(log *slog.Logger) error {
 	var (
-		id         = flag.String("id", env("RAFT_ID", ""), "this node's ID [RAFT_ID]")
-		raftPeers  = flag.String("raft-peers", env("RAFT_PEERS", ""), "id=host:port for every node's Raft port, comma-separated [RAFT_PEERS]")
-		apiPeers   = flag.String("api-peers", env("API_PEERS", ""), "id=host:port for every node's client API, comma-separated [API_PEERS]")
-		raftListen = flag.String("raft-listen", env("RAFT_LISTEN", ":7100"), "address for Raft traffic [RAFT_LISTEN]")
-		apiListen  = flag.String("api-listen", env("API_LISTEN", ":7000"), "address for the client API [API_LISTEN]")
-		binListen  = flag.String("bin-listen", env("BIN_LISTEN", ""), "address for the binary client protocol (default: API port + 200, e.g. :7200); \"off\" = none [BIN_LISTEN]")
-		binAdv     = flag.String("bin-advertise", env("BIN_ADVERTISE", ""), "binary address clients should dial (default: this node's API host + the bin-listen port) [BIN_ADVERTISE]")
-		dataDir    = flag.String("data", env("DATA_DIR", "./raft-data"), "directory for the write-ahead log [DATA_DIR]")
-		fsync      = flag.Bool("fsync", envBool("FSYNC", true), "fsync the WAL; never turn off in a real run [FSYNC]")
-		heartbeat  = flag.Duration("heartbeat", envDur("HEARTBEAT", 50*time.Millisecond), "leader heartbeat interval [HEARTBEAT]")
-		election   = flag.Duration("election-timeout", envDur("ELECTION_TIMEOUT", 500*time.Millisecond), "minimum election timeout; a crashed leader is replaced after 1-2x this [ELECTION_TIMEOUT]")
-		groups     = flag.Int("groups", envInt("GROUPS", 1), "Raft groups (Multi-Raft): clinics are split over them and their leaders spread over the nodes [GROUPS]")
-		preferred  = flag.String("preferred-leader", env("PREFERRED_LEADER", ""), "node that should lead when healthy, e.g. the one next to most clients [PREFERRED_LEADER]")
-		fastPath   = flag.Bool("fast-path", envBool("FAST_PATH", true), "answer losing holds and retries without consensus [FAST_PATH]")
-		maxPending = flag.Int("max-pending", envInt("MAX_PENDING", 0), "admission control: max requests in progress on the leader before answering busy (0 = default 10000, -1 = no limit) [MAX_PENDING]")
-		maxBatch   = flag.Int("max-batch", envInt("MAX_BATCH", 0), "max commands per log entry (0 = default) [MAX_BATCH]")
-		inflight   = flag.Int("max-inflight-batches", envInt("MAX_INFLIGHT_BATCHES", 0), "max proposed-but-unapplied entries (0 = default) [MAX_INFLIGHT_BATCHES]")
-		preVote    = flag.Bool("prevote", envBool("PREVOTE", true), "Pre-Vote elections [PREVOTE]")
-		quorum     = flag.Bool("check-quorum", envBool("CHECK_QUORUM", true), "CheckQuorum and leader leases [CHECK_QUORUM]")
-		admin      = flag.Bool("admin", envBool("ADMIN_ENDPOINTS", false), "enable /admin fault-injection endpoints; experiments only [ADMIN_ENDPOINTS]")
-		snapEvery  = flag.Int("snapshot-entries", envInt("SNAPSHOT_ENTRIES", 0), "snapshot after this many log entries (0 = default 50000, -1 = never) [SNAPSHOT_ENTRIES]")
-		snapMB     = flag.Int("snapshot-mb", envInt("SNAPSHOT_MB", 0), "snapshot after this many MB of log (0 = default 128) [SNAPSHOT_MB]")
-		segmentMB  = flag.Int("wal-segment-mb", envInt("WAL_SEGMENT_MB", 0), "WAL segment file size in MB (0 = default 64) [WAL_SEGMENT_MB]")
-		prealloc   = flag.Bool("wal-prealloc", envBool("WAL_PREALLOC", true), "preallocate WAL segments so fdatasync skips metadata (Linux) [WAL_PREALLOC]")
+		id          = flag.String("id", env("RAFT_ID", ""), "this node's ID [RAFT_ID]")
+		raftPeers   = flag.String("raft-peers", env("RAFT_PEERS", ""), "id=host:port for every node's Raft port, comma-separated [RAFT_PEERS]")
+		apiPeers    = flag.String("api-peers", env("API_PEERS", ""), "id=host:port for every node's client API, comma-separated [API_PEERS]")
+		raftListen  = flag.String("raft-listen", env("RAFT_LISTEN", ":7100"), "address for Raft traffic [RAFT_LISTEN]")
+		apiListen   = flag.String("api-listen", env("API_LISTEN", ":7000"), "address for the client API [API_LISTEN]")
+		binListen   = flag.String("bin-listen", env("BIN_LISTEN", ""), "address for the binary client protocol (default: API port + 200, e.g. :7200); \"off\" = none [BIN_LISTEN]")
+		binAdv      = flag.String("bin-advertise", env("BIN_ADVERTISE", ""), "binary address clients should dial (default: this node's API host + the bin-listen port) [BIN_ADVERTISE]")
+		dataDir     = flag.String("data", env("DATA_DIR", "./raft-data"), "directory for the write-ahead log [DATA_DIR]")
+		fsync       = flag.Bool("fsync", envBool("FSYNC", true), "fsync the WAL; never turn off in a real run [FSYNC]")
+		heartbeat   = flag.Duration("heartbeat", envDur("HEARTBEAT", 50*time.Millisecond), "leader heartbeat interval [HEARTBEAT]")
+		election    = flag.Duration("election-timeout", envDur("ELECTION_TIMEOUT", 500*time.Millisecond), "minimum election timeout; a crashed leader is replaced after 1-2x this [ELECTION_TIMEOUT]")
+		groups      = flag.Int("groups", envInt("GROUPS", 1), "Raft groups (Multi-Raft): clinics are split over them and their leaders spread over the nodes [GROUPS]")
+		preferred   = flag.String("preferred-leader", env("PREFERRED_LEADER", ""), "node that should lead when healthy, e.g. the one next to most clients [PREFERRED_LEADER]")
+		fastPath    = flag.Bool("fast-path", envBool("FAST_PATH", true), "answer losing holds and retries without consensus [FAST_PATH]")
+		maxPending  = flag.Int("max-pending", envInt("MAX_PENDING", 0), "admission control: max requests in progress on the leader before answering busy (0 = default 10000, -1 = no limit) [MAX_PENDING]")
+		maxBatch    = flag.Int("max-batch", envInt("MAX_BATCH", 0), "max commands per log entry (0 = default) [MAX_BATCH]")
+		inflight    = flag.Int("max-inflight-batches", envInt("MAX_INFLIGHT_BATCHES", 0), "max proposed-but-unapplied entries (0 = default) [MAX_INFLIGHT_BATCHES]")
+		preVote     = flag.Bool("prevote", envBool("PREVOTE", true), "Pre-Vote elections [PREVOTE]")
+		quorum      = flag.Bool("check-quorum", envBool("CHECK_QUORUM", true), "CheckQuorum and leader leases [CHECK_QUORUM]")
+		admin       = flag.Bool("admin", envBool("ADMIN_ENDPOINTS", false), "enable /admin fault-injection endpoints; experiments only [ADMIN_ENDPOINTS]")
+		escrowEvery = flag.Duration("escrow-interval", envDur("ESCROW_INTERVAL", 0), "Multi-Raft: how often the escrow rebalancer looks for empty shares (0 = default) [ESCROW_INTERVAL]")
+		snapEvery   = flag.Int("snapshot-entries", envInt("SNAPSHOT_ENTRIES", 0), "snapshot after this many log entries (0 = default 50000, -1 = never) [SNAPSHOT_ENTRIES]")
+		snapMB      = flag.Int("snapshot-mb", envInt("SNAPSHOT_MB", 0), "snapshot after this many MB of log (0 = default 128) [SNAPSHOT_MB]")
+		segmentMB   = flag.Int("wal-segment-mb", envInt("WAL_SEGMENT_MB", 0), "WAL segment file size in MB (0 = default 64) [WAL_SEGMENT_MB]")
+		prealloc    = flag.Bool("wal-prealloc", envBool("WAL_PREALLOC", true), "preallocate WAL segments so fdatasync skips metadata (Linux) [WAL_PREALLOC]")
 	)
 	flag.Parse()
 
@@ -142,6 +145,7 @@ func run(log *slog.Logger) error {
 		reps = append(reps, replica.New(node, booking.NewFSM(), replica.Config{
 			MaxBatch: *maxBatch, MaxInflightBatches: *inflight, DisableFastPath: !*fastPath, MaxPending: *maxPending,
 			SnapshotEntries: *snapEvery, SnapshotBytes: int64(*snapMB) << 20,
+			Clock: func() time.Time { return time.Now().Add(time.Duration(clockOffset.Load())) },
 		}))
 	}
 	node := nodes[0]
@@ -150,7 +154,7 @@ func run(log *slog.Logger) error {
 	srv.Drops = tr.Dropped.Load
 	srv.Core = coreMetrics
 	if *admin {
-		srv.Admin = &nodeAdmin{tr: tr, node: node, log: log}
+		srv.Admin = &nodeAdmin{tr: tr, node: node, nodes: nodes, log: log}
 		log.Warn("admin fault-injection endpoints are ON (experiments only)")
 	}
 	if *binListen == "" {
@@ -177,7 +181,7 @@ func run(log *slog.Logger) error {
 			return err
 		}
 		rb := &escrow.Rebalancer{Client: cl, View: func() []wire.EscrowGroup { return server.EscrowView(reps) },
-			Active: func() bool { return nodes[0].Status().Role == core.Leader }}
+			Active: func() bool { return nodes[0].Status().Role == core.Leader }, Interval: *escrowEvery}
 		rctx, rcancel := context.WithCancel(context.Background())
 		defer rcancel()
 		go rb.Run(rctx)
@@ -275,11 +279,97 @@ func advertise(explicit, listen, apiAddr string) string {
 	return net.JoinHostPort(host, port)
 }
 
+// clockOffset shifts the wall clock this node stamps hold times with
+// (experiments: /admin/fault clock_offset).
+var clockOffset atomic.Int64
+
 // nodeAdmin implements fault injection for experiments.
 type nodeAdmin struct {
-	tr   *core.TCPTransport
-	node *core.Node
-	log  *slog.Logger
+	tr    *core.TCPTransport
+	node  *core.Node   // group 0
+	nodes []*core.Node // every group
+	log   *slog.Logger
+
+	mu       sync.Mutex
+	stopBurn chan struct{}
+}
+
+// Fault replaces this node's gray-failure faults.
+func (a *nodeAdmin) Fault(req wire.FaultRequest) error {
+	links := map[string]core.LinkFault{}
+	for peer, f := range req.Links {
+		lf := core.LinkFault{Loss: f.Loss, DropOut: f.DropOut, DropIn: f.DropIn}
+		var err error
+		if lf.Delay, err = optDur(f.Delay); err != nil {
+			return fmt.Errorf("links.%s.delay: %w", peer, err)
+		}
+		if lf.Jitter, err = optDur(f.Jitter); err != nil {
+			return fmt.Errorf("links.%s.jitter: %w", peer, err)
+		}
+		if lf.Loss < 0 || lf.Loss > 1 {
+			return fmt.Errorf("links.%s.loss must be between 0 and 1", peer)
+		}
+		links[peer] = lf
+	}
+	fsync, err := optDur(req.FsyncDelay)
+	if err != nil {
+		return fmt.Errorf("fsync_delay: %w", err)
+	}
+	clock, err := optDur(req.ClockOffset)
+	if err != nil {
+		return fmt.Errorf("clock_offset: %w", err)
+	}
+	if req.CPUBurn < 0 || req.CPUBurn > 64 {
+		return errors.New("cpu_burn must be between 0 and 64")
+	}
+	a.log.Warn("admin: faults", "links", req.Links, "fsync_delay", fsync, "cpu_burn", req.CPUBurn, "clock_offset", clock)
+	a.tr.SetLinkFaults(links)
+	for _, n := range a.nodes {
+		n.SetFsyncDelay(fsync)
+	}
+	clockOffset.Store(int64(clock))
+	a.burn(req.CPUBurn)
+	return nil
+}
+
+// burn keeps n goroutines spinning until the next call (a busy CPU).
+func (a *nodeAdmin) burn(n int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.stopBurn != nil {
+		close(a.stopBurn)
+		a.stopBurn = nil
+	}
+	if n == 0 {
+		return
+	}
+	stop := make(chan struct{})
+	a.stopBurn = stop
+	for i := 0; i < n; i++ {
+		go func() {
+			x := uint64(1)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				for j := 0; j < 100000; j++ {
+					x = x*6364136223846793005 + 1442695040888963407
+				}
+				burnSink.Store(x)
+			}
+		}()
+	}
+}
+
+var burnSink atomic.Uint64
+
+func optDur(s string) (time.Duration, error) {
+	if s == "" {
+		return 0, nil
+	}
+	return time.ParseDuration(s)
 }
 
 func (a *nodeAdmin) Transfer(ctx context.Context, to string) error {
@@ -300,8 +390,9 @@ func (a *nodeAdmin) Isolate(peers []string) {
 }
 
 func (a *nodeAdmin) Heal() {
-	a.log.Warn("admin: healing partition")
+	a.log.Warn("admin: healing partition and clearing faults")
 	a.tr.Unblock()
+	_ = a.Fault(wire.FaultRequest{})
 }
 
 func env(k, def string) string {

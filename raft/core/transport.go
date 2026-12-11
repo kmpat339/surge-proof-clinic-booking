@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -49,6 +50,54 @@ type TCPTransport struct {
 	// blocked simulates a network partition for experiments (R3): messages to
 	// and from these node IDs are dropped. nil = no partition.
 	blocked atomic.Pointer[map[string]bool]
+	// faults degrades links to single peers for experiments (gray failures).
+	faults atomic.Pointer[map[string]LinkFault]
+}
+
+// LinkFault degrades the link to one peer, for fail-slow and partial-partition
+// experiments. Faults apply to what this node sends (Delay, Jitter, Loss,
+// DropOut) or receives (DropIn); to degrade a link both ways, set it on both
+// ends.
+type LinkFault struct {
+	Delay  time.Duration `json:"delay,omitempty"`  // added to every message sent to the peer
+	Jitter time.Duration `json:"jitter,omitempty"` // +/- this much, uniformly (order is kept, as TCP would)
+	// Loss drops this share of the messages sent to the peer. A whole Raft
+	// message is lost (an omission fault), which is harsher than packet loss:
+	// TCP would retransmit a lost packet, Raft has to re-send the message.
+	Loss    float64 `json:"loss,omitempty"`
+	DropOut bool    `json:"drop_out,omitempty"` // send nothing to the peer (one-way cut)
+	DropIn  bool    `json:"drop_in,omitempty"`  // ignore everything from the peer (one-way cut)
+}
+
+// SetLinkFaults replaces every link fault (peer ID -> fault); nil or empty
+// clears them. Block/Unblock are separate and unaffected.
+func (t *TCPTransport) SetLinkFaults(f map[string]LinkFault) {
+	if len(f) == 0 {
+		t.faults.Store(nil)
+		return
+	}
+	c := make(map[string]LinkFault, len(f))
+	for k, v := range f {
+		c[k] = v
+	}
+	t.faults.Store(&c)
+}
+
+// LinkFaults returns the current link faults (nil = none).
+func (t *TCPTransport) LinkFaults() map[string]LinkFault {
+	if m := t.faults.Load(); m != nil {
+		return *m
+	}
+	return nil
+}
+
+func (t *TCPTransport) linkFault(id string) (LinkFault, bool) {
+	m := t.faults.Load()
+	if m == nil {
+		return LinkFault{}, false
+	}
+	f, ok := (*m)[id]
+	return f, ok
 }
 
 // Block drops all Raft traffic to and from the given nodes until Unblock,
@@ -72,6 +121,17 @@ func (t *TCPTransport) isBlocked(id string) bool {
 type peerConn struct {
 	id, addr string
 	q        chan Message
+
+	// The delay line for LinkFault.Delay: messages wait in dq until their
+	// time, then join q. lastAt keeps them in order despite jitter.
+	dq     chan delayed
+	dmu    sync.Mutex
+	lastAt time.Time
+}
+
+type delayed struct {
+	at time.Time
+	m  Message
 }
 
 // NewTCPTransport listens on listenAddr and connects lazily to every peer.
@@ -93,10 +153,11 @@ func NewTCPTransport(self, listenAddr string, peers map[string]string) (*TCPTran
 		if id == self {
 			continue
 		}
-		p := &peerConn{id: id, addr: addr, q: make(chan Message, peerQueueSize)}
+		p := &peerConn{id: id, addr: addr, q: make(chan Message, peerQueueSize), dq: make(chan delayed, peerQueueSize)}
 		t.peers[id] = p
-		t.wg.Add(1)
+		t.wg.Add(2)
 		go t.writeLoop(p)
+		go t.delayLoop(p)
 	}
 	t.wg.Add(1)
 	go t.acceptLoop()
@@ -110,6 +171,30 @@ func (t *TCPTransport) Send(m Message) {
 	p, ok := t.peers[m.To]
 	if !ok || t.isBlocked(m.To) {
 		return
+	}
+	if f, ok := t.linkFault(m.To); ok {
+		if f.DropOut || (f.Loss > 0 && rand.Float64() < f.Loss) {
+			return
+		}
+		if f.Delay > 0 || f.Jitter > 0 {
+			d := f.Delay
+			if f.Jitter > 0 {
+				d += time.Duration(rand.Int64N(int64(2*f.Jitter)+1)) - f.Jitter
+			}
+			p.dmu.Lock()
+			at := time.Now().Add(d)
+			if at.Before(p.lastAt) {
+				at = p.lastAt
+			}
+			p.lastAt = at
+			p.dmu.Unlock()
+			select {
+			case p.dq <- delayed{at, m}:
+			default:
+				t.Dropped.Add(1)
+			}
+			return
+		}
 	}
 	select {
 	case p.q <- m:
@@ -203,6 +288,9 @@ func (t *TCPTransport) readLoop(c net.Conn) {
 		if t.isBlocked(m.From) {
 			continue // partitioned: as if it never arrived
 		}
+		if f, ok := t.linkFault(m.From); ok && f.DropIn {
+			continue
+		}
 		select {
 		case t.recvC <- m: // blocks when the node is behind: natural back-pressure on this peer
 		case <-t.closed:
@@ -265,6 +353,34 @@ func (t *TCPTransport) writeLoop(p *peerConn) {
 		}
 		if err != nil {
 			closeConn() // reconnect on the next message
+		}
+	}
+}
+
+// delayLoop releases delayed messages to the peer's queue when they are due.
+func (t *TCPTransport) delayLoop(p *peerConn) {
+	defer t.wg.Done()
+	timer := time.NewTimer(time.Hour)
+	defer timer.Stop()
+	for {
+		var d delayed
+		select {
+		case d = <-p.dq:
+		case <-t.closed:
+			return
+		}
+		if wait := time.Until(d.at); wait > 0 {
+			timer.Reset(wait)
+			select {
+			case <-timer.C:
+			case <-t.closed:
+				return
+			}
+		}
+		select {
+		case p.q <- d.m:
+		default:
+			t.Dropped.Add(1)
 		}
 	}
 }

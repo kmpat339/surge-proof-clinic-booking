@@ -34,7 +34,35 @@ const (
 	// Not admin-only in spirit (it is how planned restarts avoid an election),
 	// but it changes the cluster, so it sits with the admin endpoints.
 	PathAdminTransfer = "/admin/transfer"
+	// PathAdminFault sets this node's gray-failure faults (body FaultRequest):
+	// slow or lossy links, one-way cuts, a slow disk, a busy CPU, a skewed
+	// clock. Each call replaces the previous faults; heal clears them.
+	PathAdminFault = "/admin/fault"
 )
+
+// FaultRequest is the body of POST /admin/fault. Durations are Go durations
+// ("50ms"). An empty request clears every fault.
+type FaultRequest struct {
+	// Links degrades this node's Raft links, by peer ID. Delay, jitter and
+	// loss apply to what this node sends; set the peer too for both ways.
+	Links map[string]LinkFault `json:"links,omitempty"`
+	// FsyncDelay is added to every WAL fsync (a fail-slow disk), every group.
+	FsyncDelay string `json:"fsync_delay,omitempty"`
+	// CPUBurn keeps this many goroutines spinning (a busy or throttled CPU).
+	CPUBurn int `json:"cpu_burn,omitempty"`
+	// ClockOffset shifts the wall clock this node stamps hold times with when
+	// it leads (leases use the monotonic clock and are not affected).
+	ClockOffset string `json:"clock_offset,omitempty"`
+}
+
+// LinkFault degrades one Raft link (see core.LinkFault).
+type LinkFault struct {
+	Delay   string  `json:"delay,omitempty"`
+	Jitter  string  `json:"jitter,omitempty"`
+	Loss    float64 `json:"loss,omitempty"`     // share of messages dropped
+	DropOut bool    `json:"drop_out,omitempty"` // send nothing to the peer
+	DropIn  bool    `json:"drop_in,omitempty"`  // ignore the peer
+}
 
 // TransferRequest is the body of POST /admin/transfer. To="" lets the
 // leader pick its most up-to-date follower.
@@ -180,25 +208,28 @@ type OK struct {
 
 // Status is the body of GET /status.
 type Status struct {
-	ID             string `json:"id"`
-	Role           string `json:"role"`
-	Term           uint64 `json:"term"`
-	Leader         string `json:"leader"`
-	LeaderAddr     string `json:"leader_addr,omitempty"`
-	Commit         uint64 `json:"commit"`
-	LastIndex      uint64 `json:"last_index"`
-	Applied        uint64 `json:"applied"`
-	LeaseValid     bool   `json:"lease_valid"`
-	Elections      uint64 `json:"elections"`
-	LeaderChanges  uint64 `json:"leader_changes"`
-	Batches        uint64 `json:"batches"`
-	Commands       uint64 `json:"commands"`
-	FastRejects    uint64 `json:"fast_rejects"`
-	FastReplays    uint64 `json:"fast_replays"`
-	InflightWaits  uint64 `json:"inflight_waits"`
-	LeaseReads     uint64 `json:"lease_reads"`
-	ReadIndexReads uint64 `json:"read_index_reads"`
-	TransportDrops uint64 `json:"transport_drops"`
+	ID         string `json:"id"`
+	Role       string `json:"role"`
+	Term       uint64 `json:"term"`
+	Leader     string `json:"leader"`
+	LeaderAddr string `json:"leader_addr,omitempty"`
+	Commit     uint64 `json:"commit"`
+	LastIndex  uint64 `json:"last_index"`
+	Applied    uint64 `json:"applied"`
+	LeaseValid bool   `json:"lease_valid"`
+	// CommittedInTerm: a leader that has committed an entry of its own term
+	// (it can serve writes and reads).
+	CommittedInTerm bool   `json:"committed_in_term,omitempty"`
+	Elections       uint64 `json:"elections"`
+	LeaderChanges   uint64 `json:"leader_changes"`
+	Batches         uint64 `json:"batches"`
+	Commands        uint64 `json:"commands"`
+	FastRejects     uint64 `json:"fast_rejects"`
+	FastReplays     uint64 `json:"fast_replays"`
+	InflightWaits   uint64 `json:"inflight_waits"`
+	LeaseReads      uint64 `json:"lease_reads"`
+	ReadIndexReads  uint64 `json:"read_index_reads"`
+	TransportDrops  uint64 `json:"transport_drops"`
 	// Snapshots: the newest snapshot's index, how many this node sent as
 	// leader and installed as follower, and how many it took itself.
 	SnapshotIndex      uint64 `json:"snapshot_index"`

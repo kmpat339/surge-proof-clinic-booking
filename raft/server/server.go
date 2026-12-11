@@ -56,6 +56,9 @@ type Admin interface {
 	// Transfer hands leadership to `to` ("" = best follower) and returns once
 	// this node is no longer leader.
 	Transfer(ctx context.Context, to string) error
+	// Fault replaces this node's gray-failure faults (an empty request clears
+	// them; Heal clears them too).
+	Fault(req wire.FaultRequest) error
 }
 
 // New creates the server for a replica. apiAddrs lets non-leaders tell
@@ -121,6 +124,17 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("POST "+wire.PathAdminHeal, func(w http.ResponseWriter, _ *http.Request) {
 			s.Admin.Heal()
 			writeJSON(w, http.StatusOK, wire.OK{Status: "healed"})
+		})
+		mux.HandleFunc("POST "+wire.PathAdminFault, func(w http.ResponseWriter, r *http.Request) {
+			var req wire.FaultRequest
+			if !readJSON(w, r, &req) {
+				return
+			}
+			if err := s.Admin.Fault(req); err != nil {
+				s.fail(w, errBad(err.Error()))
+				return
+			}
+			writeJSON(w, http.StatusOK, wire.OK{Status: "faults set"})
 		})
 		mux.HandleFunc("POST "+wire.PathAdminTransfer, func(w http.ResponseWriter, r *http.Request) {
 			var req wire.TransferRequest
@@ -270,7 +284,7 @@ func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
 	out := wire.Status{
 		ID: st.ID, Role: st.Role.String(), Term: st.Term, Leader: st.Leader, LeaderAddr: s.apiAddrs[st.Leader],
 		Commit: st.Commit, LastIndex: st.LastIndex, Applied: s.rep.FSM().Applied(),
-		LeaseValid: st.LeaseValid(time.Now()), Elections: st.Elections, LeaderChanges: st.LeaderChanges,
+		LeaseValid: st.LeaseValid(time.Now()), CommittedInTerm: st.CommittedInTerm, Elections: st.Elections, LeaderChanges: st.LeaderChanges,
 		Batches: bs.Batches, Commands: bs.Commands, FastRejects: bs.FastRejects, FastReplays: bs.FastReplays,
 		InflightWaits: bs.Waits, LeaseReads: bs.LeaseReads, ReadIndexReads: bs.ReadIndexReads,
 		SnapshotIndex: st.SnapshotIndex, SnapshotsSent: st.SnapshotsSent, SnapshotsInstalled: st.SnapshotsInstalled,

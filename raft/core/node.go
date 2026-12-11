@@ -318,6 +318,11 @@ func (n *Node) Compact(index uint64, data []byte) error {
 // Status returns the latest snapshot of this node.
 func (n *Node) Status() Status { return *n.status.Load() }
 
+// SetFsyncDelay makes every WAL fsync take d longer (0 = normal). For
+// fail-slow experiments only: the node keeps sending heartbeats, so a slow
+// leader disk is a gray failure that no election fixes on its own.
+func (n *Node) SetFsyncDelay(d time.Duration) { n.disk.wal.syncDelay.Store(int64(d)) }
+
 // Done is closed when the node has stopped.
 func (n *Node) Done() <-chan struct{} { return n.doneC }
 

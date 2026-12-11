@@ -34,6 +34,11 @@ type Options struct {
 	// Groups > 1 runs Multi-Raft: that many Raft groups per node, over one
 	// transport, with group g's preferred leader on node g (leaders spread).
 	Groups int
+	// EscrowInterval is how often the escrow rebalancer runs (default 20 ms).
+	EscrowInterval time.Duration
+	// ClockFor, if set, gives each node its own wall clock for hold-time
+	// stamps (clock-skew experiments).
+	ClockFor func(id string) func() time.Time
 	// Wrap, if set, wraps each node's HTTP handler (e.g. to inject faults).
 	Wrap func(id string, h http.Handler) http.Handler
 	// WrapBin, if set, maps each node's binary address to the one it
@@ -128,7 +133,11 @@ func (c *Cluster) startRebalancer(id string) {
 		return
 	}
 	reps := n.reps
-	n.rb = &escrow.Rebalancer{Client: submitter{c}, Interval: 20 * time.Millisecond,
+	every := c.opts.EscrowInterval
+	if every == 0 {
+		every = 20 * time.Millisecond
+	}
+	n.rb = &escrow.Rebalancer{Client: submitter{c}, Interval: every,
 		View:   func() []wire.EscrowGroup { return server.EscrowView(reps) },
 		Active: func() bool { return reps[0].Node().Status().Role == core.Leader }}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -203,7 +212,11 @@ func (c *Cluster) startWith(id string, ln net.Listener) {
 		if err != nil {
 			c.t.Fatal(err)
 		}
-		reps = append(reps, replica.New(n, booking.NewFSM(), c.opts.Replica))
+		rcfg := c.opts.Replica
+		if c.opts.ClockFor != nil {
+			rcfg.Clock = c.opts.ClockFor(id)
+		}
+		reps = append(reps, replica.New(n, booking.NewFSM(), rcfg))
 	}
 	srv0 := server.NewGroups(reps, c.Addr)
 	srv0.Admin = &admin{c: c, id: id}
@@ -421,7 +434,33 @@ type admin struct {
 
 func (a *admin) Crash()           { a.c.Kill(a.id) }
 func (a *admin) Isolate([]string) { a.c.Net.Isolate(a.id) }
-func (a *admin) Heal()            { a.c.Net.Heal() }
+func (a *admin) Heal() {
+	a.c.Net.Heal()
+	_ = a.Fault(wire.FaultRequest{})
+}
+
+// Fault supports the slow disk here; link, CPU and clock faults need a real
+// raftnode (the simulated network has no per-link delay).
+func (a *admin) Fault(req wire.FaultRequest) error {
+	if len(req.Links) > 0 || req.CPUBurn != 0 || req.ClockOffset != "" {
+		return fmt.Errorf("localcluster: only fsync_delay is supported")
+	}
+	d := time.Duration(0)
+	if req.FsyncDelay != "" {
+		var err error
+		if d, err = time.ParseDuration(req.FsyncDelay); err != nil {
+			return err
+		}
+	}
+	a.c.mu.Lock()
+	defer a.c.mu.Unlock()
+	if n := a.c.nodes[a.id]; n != nil {
+		for _, r := range n.reps {
+			r.Node().SetFsyncDelay(d)
+		}
+	}
+	return nil
+}
 func (a *admin) Transfer(ctx context.Context, to string) error {
 	r := a.c.Replica(a.id)
 	if r == nil {

@@ -127,3 +127,69 @@ func TestTCPTransportBlock(t *testing.T) {
 		t.Fatal("message not delivered after Unblock")
 	}
 }
+
+// Link faults: delay keeps order and adds latency; DropOut, DropIn and Loss=1
+// lose messages; clearing the faults restores delivery.
+func TestTCPTransportLinkFaults(t *testing.T) {
+	a, err := NewTCPTransport("a", "127.0.0.1:0", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := NewTCPTransport("b", "127.0.0.1:0", map[string]string{"a": a.Addr()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	defer b.Close()
+	recv := func(want uint64, within time.Duration) time.Duration {
+		t.Helper()
+		start := time.Now()
+		select {
+		case m := <-a.Recv():
+			if m.Ctx != want {
+				t.Fatalf("got ctx %d, want %d", m.Ctx, want)
+			}
+			return time.Since(start)
+		case <-time.After(within):
+			t.Fatalf("message %d not delivered", want)
+		}
+		return 0
+	}
+	none := func() {
+		t.Helper()
+		select {
+		case m := <-a.Recv():
+			t.Fatalf("message delivered through a fault: %v", m)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	send := func(ctx uint64) { b.Send(Message{Type: MsgHeartbeat, From: "b", To: "a", Ctx: ctx}) }
+
+	send(1)
+	recv(1, 2*time.Second) // connection up
+
+	b.SetLinkFaults(map[string]LinkFault{"a": {Delay: 150 * time.Millisecond, Jitter: 50 * time.Millisecond}})
+	for i := uint64(2); i < 12; i++ {
+		send(i)
+	}
+	if d := recv(2, 2*time.Second); d < 90*time.Millisecond {
+		t.Fatalf("delayed message arrived after %v", d)
+	}
+	for i := uint64(3); i < 12; i++ {
+		recv(i, time.Second) // in order despite jitter
+	}
+
+	b.SetLinkFaults(map[string]LinkFault{"a": {Loss: 1}})
+	send(20)
+	none()
+	b.SetLinkFaults(map[string]LinkFault{"a": {DropOut: true}})
+	send(21)
+	none()
+	b.SetLinkFaults(nil)
+	a.SetLinkFaults(map[string]LinkFault{"b": {DropIn: true}})
+	send(22)
+	none()
+	a.SetLinkFaults(nil)
+	send(23)
+	recv(23, 2*time.Second)
+}
