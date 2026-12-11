@@ -15,7 +15,8 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."      # repo root, so ./setup.sh and go run ./src/check work
-OUT=results/e2               # tracked in git: the numbers the report uses
+OUT="${OUT:-results/e2}"     # tracked in git: the numbers the report uses
+                             # trial run elsewhere: OUT=results/e2-trial SLOT_COUNTS=1 REPS=1
 LOG=results/local/e2-run-all.log
 PEAK="${PEAK:-200}"          # patients in the rush
 SLOT_COUNTS="${SLOT_COUNTS:-1 10 100 1000}"
@@ -70,13 +71,13 @@ rush() {
   case "$mode" in naive|lock|conditional) ;; *) die "mode must be naive, lock or conditional" ;; esac
   table=$(terraform -chdir=infra/terraform output -raw table_name)
 
-  [ -f "$OUT/summary.csv" ] || echo "approach,servers,slots,rep,hold_ok,slots_double_held,extra_winners,double_booked_slots,lost_bookings,check_exit,hold_requests,hold_failures,holds_per_s,p50_ms,p95_ms,p99_ms,error_pct,run" > "$OUT/summary.csv"
+  [ -f "$OUT/summary.csv" ] || echo "approach,servers,slots,rep,peak,hold_ok,slots_double_held,extra_winners,double_booked_slots,lost_bookings,check_exit,hold_requests,hold_failures,holds_per_s,p50_ms,p95_ms,p99_ms,error_pct,run" > "$OUT/summary.csv"
   deploy "$mode" "$tasks"
 
   for slots in $SLOT_COUNTS; do
     for rep in $(seq 1 "$REPS"); do
-      if grep -q "^$mode,$tasks,$slots,$rep," "$OUT/summary.csv"; then
-        say "skip $mode / $tasks srv / $slots slots / rep $rep (already in summary)"
+      if grep -q "^$mode,$tasks,$slots,$rep,$PEAK," "$OUT/summary.csv"; then
+        say "skip $mode / $tasks srv / $slots slots / rep $rep / $PEAK patients (already in summary)"
         continue
       fi
       local name="E2-$mode-${tasks}srv-${slots}slots-r$rep" dir code
@@ -103,7 +104,7 @@ rush() {
       [ -n "$s" ] || die "no POST /holds row in $dir/locust_stats.csv"
       local err
       err=$(echo "$s" | awk -F, '{ printf "%.3f", ($1 > 0 ? 100 * $2 / $1 : 0) }')
-      echo "$mode,$tasks,$slots,$rep,$c,$code,$s,$err,$(basename "$dir")" >> "$OUT/summary.csv"
+      echo "$mode,$tasks,$slots,$rep,$PEAK,$c,$code,$s,$err,$(basename "$dir")" >> "$OUT/summary.csv"
       say "saved: $mode,$tasks,$slots,$rep -> $c (check exit $code)"
     done
   done
