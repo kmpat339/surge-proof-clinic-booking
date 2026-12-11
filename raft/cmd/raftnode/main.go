@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
@@ -55,6 +56,7 @@ func run(log *slog.Logger) error {
 		fsync      = flag.Bool("fsync", envBool("FSYNC", true), "fsync the WAL; never turn off in a real run [FSYNC]")
 		heartbeat  = flag.Duration("heartbeat", envDur("HEARTBEAT", 50*time.Millisecond), "leader heartbeat interval [HEARTBEAT]")
 		election   = flag.Duration("election-timeout", envDur("ELECTION_TIMEOUT", 500*time.Millisecond), "minimum election timeout; a crashed leader is replaced after 1-2x this [ELECTION_TIMEOUT]")
+		groups     = flag.Int("groups", envInt("GROUPS", 1), "Raft groups (Multi-Raft): clinics are split over them and their leaders spread over the nodes [GROUPS]")
 		preferred  = flag.String("preferred-leader", env("PREFERRED_LEADER", ""), "node that should lead when healthy, e.g. the one next to most clients [PREFERRED_LEADER]")
 		fastPath   = flag.Bool("fast-path", envBool("FAST_PATH", true), "answer losing holds and retries without consensus [FAST_PATH]")
 		maxPending = flag.Int("max-pending", envInt("MAX_PENDING", 0), "admission control: max requests in progress on the leader before answering busy (0 = default 10000, -1 = no limit) [MAX_PENDING]")
@@ -96,25 +98,53 @@ func run(log *slog.Logger) error {
 	}
 	defer tr.Close()
 
-	ncfg := core.Config{
-		ID: *id, Peers: wire.PeerIDs(rp), DataDir: *dataDir, Fsync: *fsync,
-		HeartbeatInterval: *heartbeat, ElectionTimeout: *election,
-		DisablePreVote: !*preVote, DisableCheckQuorum: !*quorum,
-		SegmentBytes: int64(*segmentMB) << 20, PreferredLeader: *preferred, DisablePreallocate: !*prealloc,
-		Logf: func(format string, args ...any) { log.Info(fmt.Sprintf(format, args...), "event", "raft") },
+	// Multi-Raft: n independent groups over one transport. Group g's data is
+	// in DATA_DIR/g<g>, and (unless PREFERRED_LEADER pins every group to one
+	// node) its preferred leader is the g-th node, so the leaders - and the
+	// write load - spread over the machines.
+	n := max(*groups, 1)
+	trs := []core.Transport{tr}
+	if n > 1 {
+		trs = core.Mux(tr, n)
 	}
+	peerIDs := wire.PeerIDs(rp)
 	coreMetrics := server.NewCoreMetrics()
-	coreMetrics.Install(&ncfg)
-	node, err := core.NewNode(ncfg, tr)
-	if err != nil {
-		return fmt.Errorf("start node: %w", err)
+	var nodes []*core.Node
+	var reps []*replica.Replica
+	for g := 0; g < n; g++ {
+		dir, pref := *dataDir, *preferred
+		if n > 1 {
+			dir = filepath.Join(*dataDir, fmt.Sprintf("g%d", g))
+			if pref == "" {
+				pref = peerIDs[g%len(peerIDs)]
+			}
+		}
+		group := g
+		ncfg := core.Config{
+			ID: *id, Peers: peerIDs, DataDir: dir, Fsync: *fsync,
+			HeartbeatInterval: *heartbeat, ElectionTimeout: *election,
+			DisablePreVote: !*preVote, DisableCheckQuorum: !*quorum,
+			SegmentBytes: int64(*segmentMB) << 20, PreferredLeader: pref, DisablePreallocate: !*prealloc,
+			Logf: func(format string, args ...any) {
+				log.Info(fmt.Sprintf(format, args...), "event", "raft", "group", group)
+			},
+		}
+		if g == 0 {
+			coreMetrics.Install(&ncfg) // core timings are reported for group 0
+		}
+		node, err := core.NewNode(ncfg, trs[g])
+		if err != nil {
+			return fmt.Errorf("start node (group %d): %w", g, err)
+		}
+		nodes = append(nodes, node)
+		reps = append(reps, replica.New(node, booking.NewFSM(), replica.Config{
+			MaxBatch: *maxBatch, MaxInflightBatches: *inflight, DisableFastPath: !*fastPath, MaxPending: *maxPending,
+			SnapshotEntries: *snapEvery, SnapshotBytes: int64(*snapMB) << 20,
+		}))
 	}
-	rep := replica.New(node, booking.NewFSM(), replica.Config{
-		MaxBatch: *maxBatch, MaxInflightBatches: *inflight, DisableFastPath: !*fastPath, MaxPending: *maxPending,
-		SnapshotEntries: *snapEvery, SnapshotBytes: int64(*snapMB) << 20,
-	})
+	node := nodes[0]
 
-	srv := server.New(rep, ap)
+	srv := server.NewGroups(reps, ap)
 	srv.Drops = tr.Dropped.Load
 	srv.Core = coreMetrics
 	if *admin {
@@ -148,30 +178,48 @@ func run(log *slog.Logger) error {
 		log.Info("shutting down", "signal", s.String())
 	case err := <-httpErr:
 		stopErr = fmt.Errorf("client API: %w", err)
-	case <-node.Done():
-		stopErr = fmt.Errorf("raft node stopped: %v", node.Err()) // e.g. the disk failed
+	case err := <-firstDone(nodes):
+		stopErr = fmt.Errorf("raft node stopped: %v", err) // e.g. the disk failed
 	}
 
-	// A leader that is shutting down on purpose hands leadership over first,
-	// so the cluster keeps taking writes instead of waiting out an election
-	// timeout (a crash, by definition, cannot do this).
-	if stopErr == nil && node.Status().Role == core.Leader {
-		tctx, tcancel := context.WithTimeout(context.Background(), 2**election)
-		err := node.TransferLeadership(tctx, "")
-		tcancel()
-		log.Info("leadership transfer before shutdown", "err", err)
+	// A leader that is shutting down on purpose hands leadership over first
+	// (in every group it leads), so the cluster keeps taking writes instead of
+	// waiting out an election timeout (a crash, by definition, cannot do this).
+	if stopErr == nil {
+		for g, nd := range nodes {
+			if nd.Status().Role == core.Leader {
+				tctx, tcancel := context.WithTimeout(context.Background(), 2**election)
+				err := nd.TransferLeadership(tctx, "")
+				tcancel()
+				log.Info("leadership transfer before shutdown", "group", g, "err", err)
+			}
+		}
 	}
 
 	// Stop taking requests, let in-flight ones finish, then stop Raft.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	httpSrv.Shutdown(ctx)
-	node.Stop()
-	rep.Stop()
-	if err := node.Err(); err != nil && stopErr == nil {
-		stopErr = err
+	for g, nd := range nodes {
+		nd.Stop()
+		reps[g].Stop()
+		if err := nd.Err(); err != nil && stopErr == nil {
+			stopErr = err
+		}
 	}
 	return stopErr
+}
+
+// firstDone delivers the error of the first group's node that stops.
+func firstDone(nodes []*core.Node) <-chan error {
+	out := make(chan error, len(nodes))
+	for _, nd := range nodes {
+		go func(nd *core.Node) {
+			<-nd.Done()
+			out <- nd.Err()
+		}(nd)
+	}
+	return out
 }
 
 // defaultBinListen is the API listen address with the port raised by 200

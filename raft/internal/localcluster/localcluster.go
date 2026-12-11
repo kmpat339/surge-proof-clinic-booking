@@ -29,6 +29,9 @@ type Options struct {
 	// tests exercise InstallSnapshot and WAL compaction).
 	SnapshotKeep int
 	SegmentBytes int64
+	// Groups > 1 runs Multi-Raft: that many Raft groups per node, over one
+	// transport, with group g's preferred leader on node g (leaders spread).
+	Groups int
 	// Wrap, if set, wraps each node's HTTP handler (e.g. to inject faults).
 	Wrap func(id string, h http.Handler) http.Handler
 	// WrapBin, if set, maps each node's binary address to the one it
@@ -59,19 +62,22 @@ func (c *Cluster) SnapshotCounts() (taken, sent, installed uint64) {
 	defer c.mu.Unlock()
 	taken, sent, installed = c.killedTaken, c.killedSent, c.killedInstalled
 	for _, n := range c.nodes {
-		s := n.rep.Node().Status()
-		taken += n.rep.Stats().Snapshots
-		sent += s.SnapshotsSent
-		installed += s.SnapshotsInstalled
+		for _, r := range n.reps {
+			s := r.Node().Status()
+			taken += r.Stats().Snapshots
+			sent += s.SnapshotsSent
+			installed += s.SnapshotsInstalled
+		}
 	}
 	return
 }
 
 type node struct {
-	rep *replica.Replica
-	srv *http.Server
-	api *server.Server
-	ln  net.Listener
+	rep  *replica.Replica   // group 0
+	reps []*replica.Replica // every group
+	srv  *http.Server
+	api  *server.Server
+	ln   net.Listener
 }
 
 // Start launches a 3-node cluster and registers cleanup with t.
@@ -112,14 +118,29 @@ func (c *Cluster) Addrs() []string {
 
 func (c *Cluster) startWith(id string, ln net.Listener) {
 	c.t.Helper()
-	n, err := core.NewNode(core.Config{ID: id, Peers: c.IDs, DataDir: filepath.Join(c.dir, id),
-		HeartbeatInterval: c.opts.Heartbeat, ElectionTimeout: c.opts.ElectionTimeout,
-		SnapshotKeep: c.opts.SnapshotKeep, SegmentBytes: c.opts.SegmentBytes}, c.Net.Transport(id))
-	if err != nil {
-		c.t.Fatal(err)
+	groups := max(c.opts.Groups, 1)
+	trs := []core.Transport{c.Net.Transport(id)}
+	if groups > 1 {
+		trs = core.Mux(trs[0], groups)
 	}
-	rep := replica.New(n, booking.NewFSM(), c.opts.Replica)
-	srv0 := server.New(rep, c.Addr)
+	var reps []*replica.Replica
+	var err error
+	for g := 0; g < groups; g++ {
+		dir := filepath.Join(c.dir, id)
+		preferred := ""
+		if groups > 1 {
+			dir = filepath.Join(dir, fmt.Sprintf("g%d", g))
+			preferred = c.IDs[g%len(c.IDs)]
+		}
+		n, err := core.NewNode(core.Config{ID: id, Peers: c.IDs, DataDir: dir,
+			HeartbeatInterval: c.opts.Heartbeat, ElectionTimeout: c.opts.ElectionTimeout,
+			SnapshotKeep: c.opts.SnapshotKeep, SegmentBytes: c.opts.SegmentBytes, PreferredLeader: preferred}, trs[g])
+		if err != nil {
+			c.t.Fatal(err)
+		}
+		reps = append(reps, replica.New(n, booking.NewFSM(), c.opts.Replica))
+	}
+	srv0 := server.NewGroups(reps, c.Addr)
 	srv0.Admin = &admin{c: c, id: id}
 	// Binary protocol on a fixed port per node (kept across restarts).
 	addr := c.Bin[id]
@@ -149,7 +170,7 @@ func (c *Cluster) startWith(id string, ln net.Listener) {
 	srv := &http.Server{Handler: h}
 	go srv.Serve(ln)
 	c.mu.Lock()
-	c.nodes[id] = &node{rep: rep, srv: srv, api: srv0, ln: ln}
+	c.nodes[id] = &node{rep: reps[0], reps: reps, srv: srv, api: srv0, ln: ln}
 	c.mu.Unlock()
 }
 
@@ -164,14 +185,16 @@ func (c *Cluster) Kill(id string) {
 	}
 	n.srv.Close()
 	n.api.CloseBinary()
-	n.rep.Node().Stop()
-	n.rep.Stop()
-	s := n.rep.Node().Status()
-	c.mu.Lock()
-	c.killedTaken += n.rep.Stats().Snapshots
-	c.killedSent += s.SnapshotsSent
-	c.killedInstalled += s.SnapshotsInstalled
-	c.mu.Unlock()
+	for _, r := range n.reps {
+		r.Node().Stop()
+		r.Stop()
+		s := r.Node().Status()
+		c.mu.Lock()
+		c.killedTaken += r.Stats().Snapshots
+		c.killedSent += s.SnapshotsSent
+		c.killedInstalled += s.SnapshotsInstalled
+		c.mu.Unlock()
+	}
 }
 
 // Restart brings a killed node back at the same address; it replays its WAL.
@@ -206,20 +229,57 @@ func (c *Cluster) Leader(timeout time.Duration) string {
 	c.t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		c.mu.Lock()
-		for id, n := range c.nodes {
-			// A working leader: it has committed in its term. It normally also
-			// holds a lease, except after a leadership transfer that timed out.
-			if s := n.rep.Node().Status(); s.Role == core.Leader && s.CommittedInTerm {
-				c.mu.Unlock()
-				return id
-			}
+		if l := c.leaders(); l != nil {
+			return l[0]
 		}
-		c.mu.Unlock()
 		time.Sleep(5 * time.Millisecond)
 	}
 	c.t.Fatal("no leader")
 	return ""
+}
+
+// leaders returns each group's working leader (one that has committed in its
+// term; it normally also holds a lease, except after a leadership transfer
+// that timed out), or nil if some group has none.
+func (c *Cluster) leaders() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]string, max(c.opts.Groups, 1))
+	for g := range out {
+		for id, n := range c.nodes {
+			if s := n.reps[g].Node().Status(); s.Role == core.Leader && s.CommittedInTerm {
+				out[g] = id
+			}
+		}
+		if out[g] == "" {
+			return nil
+		}
+	}
+	return out
+}
+
+// Leaders returns every group's leader (Multi-Raft), waiting up to timeout.
+func (c *Cluster) Leaders(timeout time.Duration) []string {
+	c.t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if l := c.leaders(); l != nil {
+			return l
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	c.t.Fatal("not every group has a leader")
+	return nil
+}
+
+// Group returns a running node's replica of group g (nil if killed).
+func (c *Cluster) Group(id string, g int) *replica.Replica {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if n := c.nodes[id]; n != nil {
+		return n.reps[g]
+	}
+	return nil
 }
 
 // Converge waits until every running node has applied the leader's commit
@@ -227,28 +287,40 @@ func (c *Cluster) Leader(timeout time.Duration) string {
 // returns the common state.
 func (c *Cluster) Converge(timeout time.Duration) booking.Dump {
 	c.t.Helper()
+	groups := max(c.opts.Groups, 1)
 	deadline := time.Now().Add(timeout)
 	for {
 		c.mu.Lock()
-		var commit uint64
-		for _, n := range c.nodes {
-			if s := n.rep.Node().Status(); s.Role == core.Leader {
-				commit = s.Commit
+		ok := true
+		commits := make([]uint64, groups)
+		for g := range commits {
+			for _, n := range c.nodes {
+				if s := n.reps[g].Node().Status(); s.Role == core.Leader {
+					commits[g] = s.Commit
+				}
+			}
+			if commits[g] == 0 {
+				ok = false
 			}
 		}
 		var dumps []booking.Dump
-		ok := commit > 0
 		for _, n := range c.nodes {
-			if n.rep.FSM().Applied() != commit {
-				ok = false
+			per := make([]booking.Dump, groups)
+			for g, r := range n.reps {
+				if r.FSM().Applied() != commits[g] {
+					ok = false
+				}
+				per[g] = r.FSM().Export()
 			}
-			dumps = append(dumps, n.rep.FSM().Export())
+			dumps = append(dumps, booking.MergeDumps(per))
 		}
 		var invErr error
 		if ok {
 			for _, n := range c.nodes {
-				if err := n.rep.FSM().CheckInvariants(); err != nil && invErr == nil {
-					invErr = err
+				for _, r := range n.reps {
+					if err := r.FSM().CheckInvariants(); err != nil && invErr == nil {
+						invErr = err
+					}
 				}
 			}
 		}
@@ -265,7 +337,7 @@ func (c *Cluster) Converge(timeout time.Duration) booking.Dump {
 			return dumps[0]
 		}
 		if time.Now().After(deadline) {
-			c.t.Fatalf("cluster did not converge (leader commit %d)", commit)
+			c.t.Fatalf("cluster did not converge (leader commits %v)", commits)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

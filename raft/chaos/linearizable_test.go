@@ -2,6 +2,7 @@ package chaos
 
 import (
 	"fmt"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/check"
 	"os"
 	"path/filepath"
 	"testing"
@@ -96,4 +97,31 @@ func TestLinearizabilityCatchesStaleRead(t *testing.T) {
 		t.Fatalf("stale read of booked slot %s was not caught: %s", booked.Slot, lin.Verdict)
 	}
 	t.Logf("one stale read in %d ops: %s (as it should be)", len(tampered), lin.Verdict)
+}
+
+// Multi-Raft under chaos: three groups over six clinics. Every operation
+// touches one clinic, hence one group, and linearizability is per object, so
+// the whole history must still be linearizable and every booking rule hold.
+func TestMultiRaftChaos(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipped in -short mode")
+	}
+	for _, seed := range seeds() {
+		t.Run(fmt.Sprintf("seed%d", seed), func(t *testing.T) {
+			res := Run(t, Options{Seed: 400 + seed, Workers: 12, Duration: 3 * time.Second, Groups: 3, Clinics: 6})
+			var rep check.Report
+			check.State(&rep, res.Final)
+			check.History(&rep, res.Final, res.Ops)
+			check.Finish(&rep)
+			if !rep.Pass {
+				t.Fatalf("violations: double=%v oversold=%v lost=%v phantom=%v state=%v (faults %v)",
+					rep.DoubleBookings, rep.Oversold, rep.LostBookings, rep.Phantom, rep.StateProblem, res.Faults)
+			}
+			lin := linearize.Check(res.Ops, poolTotals(res.Final), 2*time.Minute)
+			t.Logf("%d ops, %d confirmed bookings, %d faults: %s", len(res.Ops), rep.ConfirmedBookings, len(res.Faults), lin.Verdict)
+			if lin.Verdict != porcupine.Ok {
+				t.Fatalf("history is %s; faults %v", lin.Verdict, res.Faults)
+			}
+		})
+	}
 }

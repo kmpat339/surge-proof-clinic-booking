@@ -86,9 +86,38 @@ type SeedRequest struct {
 	Pools []Pool `json:"pools"`
 }
 
-// PolicyRequest is the body of POST /v1/policy.
+// PolicyRequest is the body of POST /v1/policy. With several Raft groups the
+// policy is set per group (the client sends it to each group's leader).
 type PolicyRequest struct {
 	OneHoldPerPatient bool `json:"one_hold_per_patient"`
+	Group             int  `json:"group,omitempty"`
+}
+
+// GroupStatus is one Raft group's state on a node (Multi-Raft).
+type GroupStatus struct {
+	Group      int    `json:"group"`
+	Role       string `json:"role"`
+	Term       uint64 `json:"term"`
+	Leader     string `json:"leader"`
+	LeaderAddr string `json:"leader_addr,omitempty"`
+	Commit     uint64 `json:"commit"`
+	Applied    uint64 `json:"applied"`
+	LeaseValid bool   `json:"lease_valid"`
+}
+
+// GroupOf is the Raft group that owns a clinic: every slot and dose pool of a
+// clinic lives in one group, so each operation touches exactly one group and
+// the whole history stays linearizable (linearizability is per object).
+func GroupOf(clinic string, groups int) int {
+	if groups <= 1 {
+		return 0
+	}
+	h := uint32(2166136261) // FNV-1a
+	for i := 0; i < len(clinic); i++ {
+		h ^= uint32(clinic[i])
+		h *= 16777619
+	}
+	return int(h % uint32(groups))
 }
 
 // OK is the body of a successful confirm/release/seed/policy.
@@ -128,8 +157,12 @@ type Status struct {
 	// BinAddr is where this node serves the binary protocol ("" = off).
 	BinAddr string `json:"bin_addr,omitempty"`
 	// Shed counts requests refused by admission control (answered "busy").
-	Shed            uint64 `json:"shed"`
-	StateMachineErr string `json:"state_machine_error,omitempty"`
+	Shed uint64 `json:"shed"`
+	// Multi-Raft: how many Raft groups the cluster runs, and each group's
+	// state on this node. The fields above describe group 0.
+	GroupCount      int           `json:"group_count"`
+	Groups          []GroupStatus `json:"groups,omitempty"`
+	StateMachineErr string        `json:"state_machine_error,omitempty"`
 }
 
 // Error codes in ErrorBody.Error.

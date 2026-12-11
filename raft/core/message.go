@@ -73,6 +73,9 @@ type Message struct {
 	HintTerm uint64
 	Ctx      uint64
 	Snap     []byte
+	// Group is the Raft group (Multi-Raft): several independent groups share
+	// one transport, and Mux routes each message to its group's node.
+	Group uint32
 }
 
 func (m Message) String() string {
@@ -106,6 +109,7 @@ func encodeMessage(e *encoder, m Message) {
 		e.entry(en)
 	}
 	e.bytes(m.Snap)
+	e.uvarint(uint64(m.Group))
 }
 
 func decodeMessage(b []byte) (Message, error) {
@@ -136,6 +140,7 @@ func decodeMessage(b []byte) (Message, error) {
 	if snap := d.bytes(); len(snap) > 0 {
 		m.Snap = snap
 	}
+	m.Group = uint32(d.uvarint())
 	if d.err != nil {
 		return Message{}, d.err
 	}

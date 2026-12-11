@@ -86,9 +86,10 @@ type Client struct {
 	nodes []string // base URLs
 	hc    *http.Client
 
-	mu     sync.Mutex
-	leader string // base URL of the last known leader ("" = unknown)
-	next   int    // round-robin position when the leader is unknown
+	mu      sync.Mutex
+	leaders map[int]string // group -> base URL of its last known leader
+	next    int            // round-robin position when a leader is unknown
+	groups  int            // Raft groups in the cluster (0 = not asked yet)
 
 	calls, attempts, redirects, retries atomic.Uint64
 
@@ -117,7 +118,8 @@ func New(cfg Config) (*Client, error) {
 	if cfg.BackoffMax == 0 {
 		cfg.BackoffMax = 500 * time.Millisecond
 	}
-	c := &Client{cfg: cfg, hc: cfg.HTTPClient, binAddrs: map[string]string{}, binPools: map[string]*binPool{}}
+	c := &Client{cfg: cfg, hc: cfg.HTTPClient, leaders: map[int]string{},
+		binAddrs: map[string]string{}, binPools: map[string]*binPool{}}
 	for _, n := range cfg.Nodes {
 		c.nodes = append(c.nodes, baseURL(n))
 	}
@@ -160,11 +162,41 @@ func (c *Client) Stats() Stats {
 		Retries: c.retries.Load(), BinAttempts: c.binAttempts.Load()}
 }
 
-// Leader returns the base URL of the last known leader ("" if unknown).
+// Leader returns the base URL of group 0's last known leader ("" if unknown).
 func (c *Client) Leader() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.leader
+	return c.leaders[0]
+}
+
+// groupCount returns how many Raft groups the cluster runs (Multi-Raft),
+// asking a node the first time. If no node answers it assumes 1 and asks
+// again next time.
+func (c *Client) groupCount(ctx context.Context) int {
+	c.mu.Lock()
+	n := c.groups
+	c.mu.Unlock()
+	if n > 0 {
+		return n
+	}
+	for _, node := range c.nodes {
+		sctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		st, err := c.NodeStatus(sctx, node)
+		cancel()
+		if err == nil {
+			n = max(st.GroupCount, 1)
+			c.mu.Lock()
+			c.groups = n
+			c.mu.Unlock()
+			return n
+		}
+	}
+	return 1
+}
+
+// groupOf is the group that owns clinic.
+func (c *Client) groupOf(ctx context.Context, clinic string) int {
+	return wire.GroupOf(clinic, c.groupCount(ctx))
 }
 
 // ---------------------------------------------------------------- slotstore.Store
@@ -172,7 +204,7 @@ func (c *Client) Leader() string {
 // Hold reserves a slot, or one dose if slotID names a dose pool.
 func (c *Client) Hold(ctx context.Context, clinicID, slotID, patientID, idempotencyKey string) (slotstore.Hold, error) {
 	var rc wire.Receipt
-	_, err := c.do(ctx, request{method: http.MethodPost, path: wire.PathHold,
+	_, err := c.do(ctx, request{group: c.groupOf(ctx, clinicID), method: http.MethodPost, path: wire.PathHold,
 		body: wire.HoldRequest{ClinicID: clinicID, SlotID: slotID, PatientID: patientID, IdempotencyKey: idempotencyKey}, out: &rc,
 		bin:   &wire.BinRequest{Op: wire.BinHold, ClinicID: clinicID, SlotID: slotID, PatientID: patientID, IdempotencyKey: idempotencyKey},
 		binOK: func(r *wire.BinResponse) { rc = r.Receipt }})
@@ -184,7 +216,9 @@ func (c *Client) Hold(ctx context.Context, clinicID, slotID, patientID, idempote
 
 // Confirm turns a live hold into a booking (safe to retry).
 func (c *Client) Confirm(ctx context.Context, h slotstore.Hold) error {
-	_, err := c.do(ctx, receiptRequest(wire.PathConfirm, wire.BinConfirm, h))
+	r := receiptRequest(wire.PathConfirm, wire.BinConfirm, h)
+	r.group = c.groupOf(ctx, h.ClinicID)
+	_, err := c.do(ctx, r)
 	return err
 }
 
@@ -192,7 +226,9 @@ func (c *Client) Confirm(ctx context.Context, h slotstore.Hold) error {
 // unknown and the retry finds the hold gone, the release did its job (the
 // patient no longer holds the slot), so it reports success.
 func (c *Client) Release(ctx context.Context, h slotstore.Hold) error {
-	ambiguous, err := c.do(ctx, receiptRequest(wire.PathRelease, wire.BinRelease, h))
+	r := receiptRequest(wire.PathRelease, wire.BinRelease, h)
+	r.group = c.groupOf(ctx, h.ClinicID)
+	ambiguous, err := c.do(ctx, r)
 	if ambiguous && errors.Is(err, slotstore.ErrHoldExpired) {
 		return nil
 	}
@@ -203,7 +239,7 @@ func (c *Client) Release(ctx context.Context, h slotstore.Hold) error {
 func (c *Client) ListOpen(ctx context.Context, clinicID, apptType string) ([]slotstore.Slot, error) {
 	var out []wire.Slot
 	q := url.Values{"clinic": {clinicID}, "type": {apptType}}
-	if _, err := c.do(ctx, request{method: http.MethodGet, path: wire.PathSlots + "?" + q.Encode(), out: &out,
+	if _, err := c.do(ctx, request{group: c.groupOf(ctx, clinicID), method: http.MethodGet, path: wire.PathSlots + "?" + q.Encode(), out: &out,
 		bin:   &wire.BinRequest{Op: wire.BinList, ClinicID: clinicID, Type: apptType},
 		binOK: func(r *wire.BinResponse) { out = r.Slots }}); err != nil {
 		return nil, err
@@ -218,26 +254,41 @@ func (c *Client) ListOpen(ctx context.Context, clinicID, apptType string) ([]slo
 // ---------------------------------------------------------------- admin
 
 // Seed creates slots and dose pools, in chunks so huge seeds don't time out.
+// With several Raft groups each clinic's share goes to its group's leader.
 func (c *Client) Seed(ctx context.Context, req wire.SeedRequest) error {
+	n := c.groupCount(ctx)
+	slots := make([][]wire.Slot, n)
+	for _, s := range req.Slots {
+		g := wire.GroupOf(s.ClinicID, n)
+		slots[g] = append(slots[g], s)
+	}
 	const chunk = 2000
-	for i := 0; i < len(req.Slots); i += chunk {
-		part := wire.SeedRequest{Slots: req.Slots[i:min(i+chunk, len(req.Slots))]}
-		if _, err := c.do(ctx, request{method: http.MethodPost, path: wire.PathSeed, body: part}); err != nil {
-			return err
+	for g := range slots {
+		for i := 0; i < len(slots[g]); i += chunk {
+			part := wire.SeedRequest{Slots: slots[g][i:min(i+chunk, len(slots[g]))]}
+			if _, err := c.do(ctx, request{group: g, method: http.MethodPost, path: wire.PathSeed, body: part}); err != nil {
+				return err
+			}
 		}
 	}
-	if len(req.Pools) > 0 {
-		if _, err := c.do(ctx, request{method: http.MethodPost, path: wire.PathSeed, body: wire.SeedRequest{Pools: req.Pools}}); err != nil {
+	for _, p := range req.Pools {
+		g := wire.GroupOf(p.ClinicID, n)
+		if _, err := c.do(ctx, request{group: g, method: http.MethodPost, path: wire.PathSeed, body: wire.SeedRequest{Pools: []wire.Pool{p}}}); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// SetPolicy sets store-wide rules (replicated through the log).
+// SetPolicy sets store-wide rules (replicated through the log of every group).
 func (c *Client) SetPolicy(ctx context.Context, oneHoldPerPatient bool) error {
-	_, err := c.do(ctx, request{method: http.MethodPost, path: wire.PathPolicy, body: wire.PolicyRequest{OneHoldPerPatient: oneHoldPerPatient}})
-	return err
+	for g := 0; g < c.groupCount(ctx); g++ {
+		if _, err := c.do(ctx, request{group: g, method: http.MethodPost, path: wire.PathPolicy,
+			body: wire.PolicyRequest{OneHoldPerPatient: oneHoldPerPatient, Group: g}}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // NodeStatus asks one specific node for its status (no leader routing).
@@ -284,6 +335,7 @@ func receiptRequest(path string, op uint8, h slotstore.Hold) request {
 // request is one call: its HTTP form, and (for the hot operations) its
 // binary form with a function that takes the binary answer.
 type request struct {
+	group        int // Raft group that owns the request's clinic
 	method, path string
 	body, out    any
 	bin          *wire.BinRequest
@@ -313,7 +365,7 @@ func (c *Client) do(ctx context.Context, r request) (ambiguous bool, err error) 
 		if attempt > 0 {
 			c.retries.Add(1)
 		}
-		target := c.pickTarget()
+		target := c.pickTarget(r.group)
 		var status int
 		var eb wire.ErrorBody
 		var aerr error
@@ -329,16 +381,16 @@ func (c *Client) do(ctx context.Context, r request) (ambiguous bool, err error) 
 		}
 		switch {
 		case aerr == nil && status < 300:
-			c.setLeader(target)
+			c.setLeader(r.group, target)
 			return ambiguous, nil
 
 		case aerr == nil && eb.Error == wire.CodeNotLeader:
 			c.redirects.Add(1)
 			if eb.LeaderAddr != "" {
-				c.setLeader(baseURL(eb.LeaderAddr))
+				c.setLeader(r.group, baseURL(eb.LeaderAddr))
 				continue // go straight to the leader, no wait
 			}
-			c.forgetLeader(target) // election in progress: wait and look around
+			c.forgetLeader(r.group, target) // election in progress: wait and look around
 			lastErr = ErrUnavailable
 
 		case aerr == nil && eb.Error == wire.CodeRetry:
@@ -361,7 +413,7 @@ func (c *Client) do(ctx context.Context, r request) (ambiguous bool, err error) 
 				return true, fmt.Errorf("%w: %v", ErrUnavailable, ctx.Err())
 			}
 			ambiguous = true
-			c.forgetLeader(target)
+			c.forgetLeader(r.group, target)
 			lastErr = fmt.Errorf("%w: %v", ErrUnavailable, aerr)
 		}
 
@@ -438,29 +490,29 @@ func toError(status int, eb wire.ErrorBody) error {
 
 // ---------------------------------------------------------------- leader cache
 
-func (c *Client) pickTarget() string {
+func (c *Client) pickTarget(group int) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.leader != "" {
-		return c.leader
+	if l := c.leaders[group]; l != "" {
+		return l
 	}
 	t := c.nodes[c.next%len(c.nodes)]
 	c.next++
 	return t
 }
 
-func (c *Client) setLeader(u string) {
+func (c *Client) setLeader(group int, u string) {
 	c.mu.Lock()
-	c.leader = u
+	c.leaders[group] = u
 	c.mu.Unlock()
 }
 
-// forgetLeader drops the cached leader if it is the node that just failed,
-// so the next attempt tries another node.
-func (c *Client) forgetLeader(failed string) {
+// forgetLeader drops a group's cached leader if it is the node that just
+// failed, so the next attempt tries another node.
+func (c *Client) forgetLeader(group int, failed string) {
 	c.mu.Lock()
-	if c.leader == failed {
-		c.leader = ""
+	if c.leaders[group] == failed {
+		delete(c.leaders, group)
 	}
 	c.mu.Unlock()
 }

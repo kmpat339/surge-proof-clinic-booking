@@ -83,6 +83,17 @@ booking API --(binary protocol or HTTP)--> leader --AppendEntries--> followers
 - Open-slot lists are cached per clinic until the clinic changes or a hold in
   it expires.
 
+**Multi-Raft** (`-groups N`): N independent Raft groups per node over one
+TCP connection per pair of nodes (`core.Mux`). Each clinic belongs to one
+group (`wire.GroupOf`, an FNV hash), so every operation touches one group, and
+the whole store stays linearizable (linearizability is per object). Group g
+prefers node g as leader, so the leaders, and the write load, spread over the
+machines. One-hold-per-patient is enforced within a group, not across groups.
+Measured honestly: on one 2-vCPU machine 3 groups are ~30% *slower* than 1
+(three logs, three sets of fsyncs and heartbeats on the same two cores); the
+gain needs a machine per leader, which is what E6 on AWS measures (spread
+workload, `GROUPS=1` vs `GROUPS=3`).
+
 **Client** (`client/`): finds the leader, follows redirects, retries unknown
 outcomes with the same idempotency key, full-jitter backoff. It uses the
 binary protocol (multiplexed TCP, request IDs, batched flushes) with every node
@@ -173,6 +184,7 @@ Every flag has an environment variable (shown in `raftnode -h`).
 | `DATA_DIR` | `./raft-data` | WAL and snapshots |
 | `HEARTBEAT`, `ELECTION_TIMEOUT` | 50ms, 500ms | a crashed leader is replaced after 1-2x the timeout |
 | `PREFERRED_LEADER` | none | node that should lead when healthy |
+| `GROUPS` | 1 | Raft groups (Multi-Raft); leaders spread over the nodes |
 | `FAST_PATH` | true | answer losing holds and retries without consensus |
 | `MAX_PENDING` | 10000 | admission control (-1 = off) |
 | `MAX_BATCH`, `MAX_INFLIGHT_BATCHES` | 2048, 8 | batching |
@@ -193,9 +205,10 @@ PGSTORE_TEST_URL=postgres://... go test ./src/slotstore/pgstore/
 
 ## Limits and next steps
 
-- One leader handles every write of the cluster. Rejections, retries and reads
-  scale with the fast path and caches, but successful writes go through one
-  log. The answer is Multi-Raft (several groups, leaders spread over nodes).
+- With one group, one leader handles every write. Rejections, retries and
+  reads scale with the fast path and caches; successful writes go through one
+  log. `GROUPS=3` spreads the writes of many clinics over three leaders, but a
+  single hot clinic still lives in one group.
 - A snapshot pauses applying for its encoding time (~0.1 s for 200k slots).
   Snapshots are infrequent (every 50,000 entries); copy-on-write state would
   remove the pause.

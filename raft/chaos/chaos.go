@@ -39,6 +39,10 @@ type Options struct {
 	// WAL segments and almost no log kept below a snapshot), so restarted
 	// and lagging nodes recover through snapshots.
 	SnapshotEntries int
+	// Groups > 1 runs Multi-Raft; Clinics spreads the waves over that many
+	// clinics (default 1; with several groups, use several clinics so every
+	// group gets traffic).
+	Groups, Clinics int
 }
 
 // Result is what a run produced.
@@ -52,7 +56,11 @@ type Result struct {
 	SnapshotsTaken, SnapshotsInstalled uint64
 }
 
-const clinic = "c1"
+// wave is the slots and pool currently open, all in one clinic.
+type wave struct {
+	clinic  string
+	targets []string
+}
 
 // Run executes one chaos run. It fails t if the cluster cannot recover.
 func Run(t testing.TB, o Options) Result {
@@ -75,7 +83,10 @@ func Run(t testing.TB, o Options) Result {
 	if o.Wave == 0 {
 		o.Wave = 250 * time.Millisecond
 	}
-	lo := localcluster.Options{}
+	if o.Clinics == 0 {
+		o.Clinics = 1
+	}
+	lo := localcluster.Options{Groups: o.Groups}
 	if o.SnapshotEntries > 0 {
 		lo.Replica.SnapshotEntries = o.SnapshotEntries
 		lo.SnapshotKeep, lo.SegmentBytes = 4, 16<<10
@@ -96,8 +107,9 @@ func Run(t testing.TB, o Options) Result {
 	// Slots open in waves (like a clinic releasing more appointments), so
 	// holds and confirms keep happening throughout the faults instead of the
 	// first few slots selling out and everything after being a rejection.
-	var current atomic.Pointer[[]string]
+	var current atomic.Pointer[wave]
 	openWave := func(n int) error {
+		clinic := fmt.Sprintf("c%d", n%o.Clinics+1)
 		seed := wire.SeedRequest{Pools: []wire.Pool{{ClinicID: clinic, PoolID: fmt.Sprintf("w%d-pool", n), Type: "covid", Total: o.PoolDoses}}}
 		targets := []string{seed.Pools[0].PoolID}
 		for i := 0; i < o.HotSlots; i++ {
@@ -108,7 +120,7 @@ func Run(t testing.TB, o Options) Result {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		err := clients[0].Seed(ctx, seed)
-		current.Store(&targets) // even if the outcome is unknown: then clients may see not_found
+		current.Store(&wave{clinic: clinic, targets: targets}) // even if the outcome is unknown: then clients may see not_found
 		return err
 	}
 	if err := openWave(0); err != nil {
@@ -151,7 +163,7 @@ func Run(t testing.TB, o Options) Result {
 					return
 				default:
 				}
-				wk.flow(fmt.Sprintf("p%d-%d", w, seq.Add(1)), *current.Load())
+				wk.flow(fmt.Sprintf("p%d-%d", w, seq.Add(1)), current.Load())
 			}
 		}(w)
 	}
@@ -205,7 +217,7 @@ type worker struct {
 	rng *rand.Rand
 }
 
-func (w *worker) record(op, slot, patient, key string, start int64, err error, exp time.Time, open []string) {
+func (w *worker) record(op, clinic, slot, patient, key string, start int64, err error, exp time.Time, open []string) {
 	o := history.Op{Client: w.id, Op: op, Clinic: clinic, Slot: slot, Patient: patient, Key: key,
 		Start: start, End: history.Now(), Outcome: Outcome(err), Open: open}
 	if !exp.IsZero() {
@@ -217,8 +229,9 @@ func (w *worker) record(op, slot, patient, key string, start int64, err error, e
 // flow: maybe browse, hold a hot slot or a dose, then confirm, release or
 // walk away. A hold with an unknown outcome is retried once with the SAME key,
 // like a patient clicking again.
-func (w *worker) flow(patient string, targets []string) {
+func (w *worker) flow(patient string, wv *wave) {
 	ctx := context.Background()
+	clinic, targets := wv.clinic, wv.targets
 	if w.rng.Intn(5) == 0 {
 		start := history.Now()
 		slots, err := w.cl.ListOpen(ctx, clinic, "covid")
@@ -226,17 +239,17 @@ func (w *worker) flow(patient string, targets []string) {
 		for _, s := range slots {
 			ids = append(ids, s.SlotID)
 		}
-		w.record(history.OpList, "", "", "", start, err, time.Time{}, ids)
+		w.record(history.OpList, clinic, "", "", "", start, err, time.Time{}, ids)
 	}
 	target := targets[w.rng.Intn(len(targets))]
 	key := fmt.Sprintf("%s-k", patient)
 	start := history.Now()
 	h, err := w.cl.Hold(ctx, clinic, target, patient, key)
-	w.record(history.OpHold, target, patient, key, start, err, h.ExpiresAt, nil)
+	w.record(history.OpHold, clinic, target, patient, key, start, err, h.ExpiresAt, nil)
 	if errors.Is(err, client.ErrUnavailable) {
 		start = history.Now()
 		h, err = w.cl.Hold(ctx, clinic, target, patient, key)
-		w.record(history.OpHold, target, patient, key, start, err, h.ExpiresAt, nil)
+		w.record(history.OpHold, clinic, target, patient, key, start, err, h.ExpiresAt, nil)
 	}
 	if err != nil {
 		return
@@ -245,16 +258,16 @@ func (w *worker) flow(patient string, targets []string) {
 	case r < 7:
 		start = history.Now()
 		err = w.cl.Confirm(ctx, h)
-		w.record(history.OpConfirm, target, patient, "", start, err, h.ExpiresAt, nil)
+		w.record(history.OpConfirm, clinic, target, patient, "", start, err, h.ExpiresAt, nil)
 		if errors.Is(err, client.ErrUnavailable) { // confirm is safe to retry
 			start = history.Now()
 			err = w.cl.Confirm(ctx, h)
-			w.record(history.OpConfirm, target, patient, "", start, err, h.ExpiresAt, nil)
+			w.record(history.OpConfirm, clinic, target, patient, "", start, err, h.ExpiresAt, nil)
 		}
 	case r < 9:
 		start = history.Now()
 		err = w.cl.Release(ctx, h)
-		w.record(history.OpRelease, target, patient, "", start, err, h.ExpiresAt, nil)
+		w.record(history.OpRelease, clinic, target, patient, "", start, err, h.ExpiresAt, nil)
 	default:
 		// walk away; the hold expires on its own (after 5 minutes)
 	}

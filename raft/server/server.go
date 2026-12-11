@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"sync"
@@ -22,8 +23,9 @@ import (
 
 // Server serves one node.
 type Server struct {
-	rep      *replica.Replica
-	apiAddrs map[string]string // node ID -> its client API address (host:port)
+	rep      *replica.Replica   // group 0 (the only group without Multi-Raft)
+	reps     []*replica.Replica // one per Raft group
+	apiAddrs map[string]string  // node ID -> its client API address (host:port)
 	// Timeout bounds each booking request. A request that times out has an
 	// unknown outcome (503 retry); the client retries with the same key.
 	Timeout time.Duration
@@ -58,8 +60,20 @@ type Admin interface {
 // New creates the server for a replica. apiAddrs lets non-leaders tell
 // clients where the leader's API is.
 func New(rep *replica.Replica, apiAddrs map[string]string) *Server {
+	return NewGroups([]*replica.Replica{rep}, apiAddrs)
+}
+
+// NewGroups creates the server for a node that runs several Raft groups
+// (Multi-Raft): reps[g] is group g. Each request goes to the group that owns
+// its clinic (wire.GroupOf).
+func NewGroups(reps []*replica.Replica, apiAddrs map[string]string) *Server {
 	reqs, lat := newHTTPMetrics()
-	return &Server{rep: rep, apiAddrs: apiAddrs, Timeout: 5 * time.Second, httpReqs: reqs, httpLat: lat}
+	return &Server{rep: reps[0], reps: reps, apiAddrs: apiAddrs, Timeout: 5 * time.Second, httpReqs: reqs, httpLat: lat}
+}
+
+// repFor returns the replica of the group that owns clinic.
+func (s *Server) repFor(clinic string) *replica.Replica {
+	return s.reps[wire.GroupOf(clinic, len(s.reps))]
 }
 
 // Handler returns the HTTP routes.
@@ -135,7 +149,7 @@ func (s *Server) hold(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := s.ctx(r)
 	defer cancel()
-	h, err := s.rep.Hold(ctx, req.ClinicID, req.SlotID, req.PatientID, req.IdempotencyKey)
+	h, err := s.repFor(req.ClinicID).Hold(ctx, req.ClinicID, req.SlotID, req.PatientID, req.IdempotencyKey)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -159,9 +173,9 @@ func (s *Server) receipt(t booking.CmdType, okStatus string) http.HandlerFunc {
 		h := slotstore.Hold{ClinicID: rc.ClinicID, SlotID: rc.SlotID, PatientID: rc.PatientID, ExpiresAt: rc.ExpiresAt}
 		var err error
 		if t == booking.CmdConfirm {
-			err = s.rep.Confirm(ctx, h)
+			err = s.repFor(rc.ClinicID).Confirm(ctx, h)
 		} else {
-			err = s.rep.Release(ctx, h)
+			err = s.repFor(rc.ClinicID).Release(ctx, h)
 		}
 		if err != nil {
 			s.fail(w, err)
@@ -179,7 +193,7 @@ func (s *Server) slots(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := s.ctx(r)
 	defer cancel()
-	open, err := s.rep.ListOpenView(ctx, clinic, typ)
+	open, err := s.repFor(clinic).ListOpenView(ctx, clinic, typ)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -198,16 +212,20 @@ func (s *Server) seed(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute) // seeding can be large
 	defer cancel()
-	slots := make([]slotstore.Slot, len(req.Slots))
-	for i, sl := range req.Slots {
-		slots[i] = slotstore.Slot{ClinicID: sl.ClinicID, SlotID: sl.SlotID, Type: sl.Type, Start: sl.Start}
+	// Each clinic belongs to one group; seed every group's share there.
+	parts := map[int][]slotstore.Slot{}
+	for _, sl := range req.Slots {
+		g := wire.GroupOf(sl.ClinicID, len(s.reps))
+		parts[g] = append(parts[g], slotstore.Slot{ClinicID: sl.ClinicID, SlotID: sl.SlotID, Type: sl.Type, Start: sl.Start})
 	}
-	if err := s.rep.SeedSlots(ctx, slots); err != nil {
-		s.fail(w, err)
-		return
+	for g, slots := range parts {
+		if err := s.reps[g].SeedSlots(ctx, slots); err != nil {
+			s.fail(w, err)
+			return
+		}
 	}
 	for _, p := range req.Pools {
-		if err := s.rep.SeedPool(ctx, p.ClinicID, p.PoolID, p.Type, p.Start, p.Total); err != nil {
+		if err := s.repFor(p.ClinicID).SeedPool(ctx, p.ClinicID, p.PoolID, p.Type, p.Start, p.Total); err != nil {
 			s.fail(w, err)
 			return
 		}
@@ -224,9 +242,13 @@ func (s *Server) policy(w http.ResponseWriter, r *http.Request) {
 	if req.OneHoldPerPatient {
 		bits |= booking.PolicyOneHoldPerPatient
 	}
+	if req.Group < 0 || req.Group >= len(s.reps) {
+		s.fail(w, errBad(fmt.Sprintf("group %d does not exist (%d groups)", req.Group, len(s.reps))))
+		return
+	}
 	ctx, cancel := s.ctx(r)
 	defer cancel()
-	if err := s.rep.SetPolicy(ctx, bits); err != nil {
+	if err := s.reps[req.Group].SetPolicy(ctx, bits); err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -246,6 +268,16 @@ func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
 		SnapshotsTaken: bs.Snapshots, TransferringTo: st.TransferringTo, LeaderTransfers: st.LeaderTransfers,
 		BinAddr: s.BinAddr, Shed: bs.Shed,
 	}
+	out.GroupCount = len(s.reps)
+	if len(s.reps) > 1 {
+		now := time.Now()
+		for g, rep := range s.reps {
+			gs := rep.Node().Status()
+			out.Groups = append(out.Groups, wire.GroupStatus{Group: g, Role: gs.Role.String(), Term: gs.Term,
+				Leader: gs.Leader, LeaderAddr: s.apiAddrs[gs.Leader], Commit: gs.Commit,
+				Applied: rep.FSM().Applied(), LeaseValid: gs.LeaseValid(now)})
+		}
+	}
 	if s.Drops != nil {
 		out.TransportDrops = s.Drops()
 	}
@@ -259,7 +291,11 @@ func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
 // script reads it after a run; comparing all three nodes' exports also shows
 // the replicas agree.
 func (s *Server) export(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, s.rep.FSM().Export())
+	dumps := make([]booking.Dump, len(s.reps))
+	for g, rep := range s.reps {
+		dumps[g] = rep.FSM().Export()
+	}
+	writeJSON(w, http.StatusOK, booking.MergeDumps(dumps))
 }
 
 // ---------------------------------------------------------------- errors

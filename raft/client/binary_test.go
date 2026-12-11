@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -230,4 +231,62 @@ func TestBusyAnswers(t *testing.T) {
 	if !errors.Is(err, ErrUnavailable) || c.Stats().Retries == 0 {
 		t.Fatalf("retrying client: %v, %+v", err, c.Stats())
 	}
+}
+
+// Multi-Raft: three groups, their leaders spread over the three nodes (each
+// group prefers a different node), clinics routed by hash, and each group's
+// state holding exactly its own clinics.
+func TestMultiRaftSpreadsLeadersAndRoutes(t *testing.T) {
+	lc := localcluster.Start(t, localcluster.Options{Groups: 3})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		l := lc.Leaders(3 * time.Second)
+		if l[0] != l[1] && l[1] != l[2] && l[0] != l[2] {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("leaders never spread: %v", l)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	c, _ := New(Config{Nodes: lc.Addrs()})
+	defer c.Close()
+	ctx := context.Background()
+	var req wire.SeedRequest
+	for i := 0; i < 30; i++ {
+		req.Slots = append(req.Slots, wire.Slot{ClinicID: fmt.Sprintf("clinic-%d", i), SlotID: "a", Type: "covid"})
+	}
+	if err := c.Seed(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 30; i++ {
+		clinic := fmt.Sprintf("clinic-%d", i)
+		h, err := c.Hold(ctx, clinic, "a", "p", fmt.Sprintf("k%d", i))
+		if err != nil {
+			t.Fatalf("%s: %v", clinic, err)
+		}
+		if err := c.Confirm(ctx, h); err != nil {
+			t.Fatal(err)
+		}
+		if open, err := c.ListOpen(ctx, clinic, "covid"); err != nil || len(open) != 0 {
+			t.Fatalf("%s still open: %v %v", clinic, open, err)
+		}
+	}
+	d := lc.Converge(5 * time.Second)
+	if len(d.Slots) != 30 {
+		t.Fatalf("merged state has %d slots", len(d.Slots))
+	}
+	perGroup := map[int]int{}
+	for g := 0; g < 3; g++ {
+		for _, s := range lc.Group("n1", g).FSM().Export().Slots {
+			if want := wire.GroupOf(s.Clinic, 3); want != g {
+				t.Fatalf("clinic %s is in group %d, should be in %d", s.Clinic, g, want)
+			}
+			perGroup[g]++
+		}
+	}
+	if len(perGroup) != 3 {
+		t.Fatalf("clinics did not spread over the groups: %v", perGroup)
+	}
+	t.Logf("slots per group: %v", perGroup)
 }
