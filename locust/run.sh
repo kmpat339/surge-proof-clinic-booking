@@ -51,7 +51,8 @@ fi
 [ -n "$host" ] || { echo "--host is required (or --host alb for the deployed stack)" >&2; exit 2; }
 
 started="$(date -u +%Y%m%dT%H%M%SZ)"
-out="$REPO/results/local/$name-$started"
+# RESULTS_ROOT: where run folders go (the in-region task writes to /tmp/results, then uploads)
+out="${RESULTS_ROOT:-$REPO/results/local}/$name-$started"
 mkdir -p "$out/history"
 
 # the slot table's size from the last ./setup.sh seed, unless -e sets it: the test must
@@ -67,6 +68,12 @@ if [ -f "$seedfile" ]; then
   [[ " ${extra[*]} " == *" SEED_TYPES="* ]] || seedenv+=("SEED_TYPES=$(seedval types)")
   echo "slot table seeded with: ${seedenv[*]} (from .clinic/seed.json)"
 fi
+# inside AWS (./setup.sh loadtest) the size comes in as environment: record it in run.json too
+for k in SEED_CLINICS SEED_SLOTS_PER_TYPE SEED_TYPES; do
+  if [ -n "${!k:-}" ] && [[ " ${seedenv[*]} ${extra[*]} " != *" $k="* ]]; then
+    seedenv+=("$k=${!k}")
+  fi
+done
 
 # settings every worker reads (clinic/config.py, clinic/shapes.py)
 envs=("SHAPE=$shape" "WORKLOAD=$workload" "HISTORY_DIR=$out/history" "RESULTS_DIR=$out" "${seedenv[@]}" "${extra[@]}")
@@ -81,7 +88,7 @@ fi
 read -r -a classlist <<< "$classes"
 
 # record exactly what ran, so any result can be explained and rerun
-commit="$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+commit="${COMMIT:-$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)}"
 {
   printf '{\n  "name": "%s",\n  "started_utc": "%s",\n  "host": "%s",\n  "shape": "%s",\n' "$name" "$started" "$host" "$shape"
   printf '  "classes": "%s",\n  "workload": "%s",\n  "commit": "%s",\n' "$classes" "$workload" "$commit"

@@ -40,6 +40,7 @@ var schema = []setting{
 	{Name: "deregistration_delay", Kind: "number", Default: "30", Help: "Seconds the ALB drains a task being removed"},
 	{Name: "booking_stop_timeout", Kind: "number", Default: "30", Help: "SIGTERM -> SIGKILL seconds when a task stops (2 = crash-like, E5)"},
 	{Name: "store_backend", Kind: "string", Default: "dynamodb", Choices: []string{"dynamodb", "raft"}, Help: "Slot store the service uses (raft: E6)"},
+	{Name: "cache_ttl_ms", Kind: "number", Default: "the service's default", Help: "E3: slot-list cache lifetime in ms, passed as CACHE_TTL_MS (0 = no cache)"},
 	{Name: "extra_env", Kind: "map", Default: "none", Help: "Extra env vars for the booking service, KEY=VALUE,KEY2=VALUE (e.g. HOLD_MODE=naive for E2)"},
 	{Name: "monitoring_public", Kind: "bool", Default: "false", Help: "Backup only: put Grafana/Prometheus behind the ALB if the private port-forward is blocked"},
 	{Name: "operator_cidrs", Kind: "list", Default: "your current IP", Help: "With monitoring_public: who can open Grafana/Prometheus, comma-separated CIDRs"},

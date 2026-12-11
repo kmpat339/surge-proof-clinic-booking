@@ -28,6 +28,8 @@ Modes
   status          what is running, versions, URLs, settings, cost
   grafana         open Grafana and Prometheus on localhost (private port-forward; Enter closes it)
   seed            wipe the slot table and fill it with open slots (do it after a deploy and before each run)
+  loadtest ARGS   run a Locust test from inside AWS; ARGS are locust/run.sh's (--name, --shape, -e ...),
+                  --host defaults to the ALB; results land in results/local/ like a laptop run
   settings        change settings (saved in infra/terraform/clinic.auto.tfvars.json)
   creds           paste a new Learner Lab session (AWS Details → AWS CLI)
   tasks N         E1: run exactly N booking tasks, wait until all are healthy
@@ -112,8 +114,8 @@ func parse(argv []string) (options, error) {
 					o.slotsPerType = n
 				}
 			}
-		case o.mode == "fault":
-			o.args = append(o.args, a) // everything after "fault" belongs to fault-inject.sh
+		case o.mode == "fault" || o.mode == "loadtest":
+			o.args = append(o.args, a) // everything after the mode belongs to fault-inject.sh / run.sh
 		case strings.HasPrefix(a, "-"):
 			return o, fmt.Errorf("unknown option %s", a)
 		case o.mode == "":
@@ -123,7 +125,7 @@ func parse(argv []string) (options, error) {
 		}
 	}
 	switch o.mode {
-	case "", "help", "deploy", "status", "grafana", "seed", "settings", "creds", "tasks", "fault", "destroy":
+	case "", "help", "deploy", "status", "grafana", "seed", "loadtest", "settings", "creds", "tasks", "fault", "destroy":
 		return o, nil
 	}
 	return o, fmt.Errorf("unknown mode %q", o.mode)
@@ -207,6 +209,11 @@ func (a *App) runMode(ctx context.Context, mode string, args []string) error {
 		return a.grafana(ctx)
 	case "seed":
 		return a.seed(ctx)
+	case "loadtest":
+		if len(args) == 0 {
+			return errors.New("usage: ./setup.sh loadtest --name NAME [--shape step|spike|ramp] [run.sh options]; locust/README.md has examples")
+		}
+		return a.full(ctx, "loadtest", func(ctx context.Context) error { return a.loadtest(ctx, args) })
 	case "settings":
 		if len(a.opts.sets) > 0 || !a.ui.TTY() {
 			if err := a.applySets(a.opts.sets); err != nil {

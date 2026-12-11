@@ -34,6 +34,7 @@ Everything for infrastructure and deployment lives in this folder; the only entr
 | `data` | DynamoDB table `clinic-slots` (`clinic_id` / `slot_id`, see [deploy contract](deploy-contract.md)), on-demand, Contributor Insights |
 | `cache` | One ElastiCache Redis 7 node (`cache.t3.micro`), private |
 | `waiting_room` | SQS standard queue (1 h retention, long polling) and a dead-letter queue |
+| `loadgen` | In-region load generator: a Locust task definition (Fargate, run on demand by `./setup.sh loadtest`), its security group and log group, and the results bucket |
 | `monitoring` | Prometheus + Grafana as their own Fargate service (one task: discovery, Prometheus, Grafana), private; opened with `./setup.sh grafana` (SSM port-forward) |
 | `dashboard` | CloudWatch dashboard `clinic-booking`: ALB, ECS, DynamoDB, SQS, Redis |
 
@@ -45,6 +46,7 @@ Everything goes through one command at the repository root, `./setup.sh` (a Go w
 ./setup.sh            # welcome screen: deploy, status, settings, experiments, credentials, destroy
 ./setup.sh deploy     # create the stack, or update only what changed
 ./setup.sh seed       # fill (or reset) the slot table: --clinics N --slots-per-type M [--types a,b]
+./setup.sh loadtest --name E1-4tasks --shape step   # a Locust test from inside AWS (below)
 ./setup.sh status     # what runs, versions, URLs, settings, cost (--secrets shows the Grafana password)
 ./setup.sh destroy    # end of session: NAT, Redis and the ALB bill by the hour
 ./setup.sh --help     # every mode and option
@@ -61,6 +63,8 @@ Deploy has eight steps: preflight, Terraform init, image repositories, images, p
 **Updates.** On a running stack, `./setup.sh deploy` rebuilds every image but pushes only those whose code changed (same code gives the same image id), so an unchanged service keeps its tasks: a booking change never restarts Grafana. Booking tasks are replaced **one at a time** (start one new task, wait until the ALB marks it healthy, stop one old task, repeat), so capacity never drops; a version that never gets healthy is rolled back automatically. That takes ~2-3 minutes per task; `--fast` replaces them all together. A first deploy takes about 10 minutes, most of it ElastiCache and the NAT gateway.
 
 **Seeding.** A fresh deploy's DynamoDB table is empty. `./setup.sh seed` runs Khush's `src/seed` against the deployed table (it wipes it first, so it is also the reset between runs) and saves the size in `.clinic/seed.json`, which `locust/run.sh` reads so the load test asks for slots that exist. Deploy notices an empty table and offers to seed it. `./setup.sh status` shows the last seed.
+
+**Load tests from inside AWS.** `./setup.sh loadtest <run.sh options>` runs `locust/run.sh` as a one-off Fargate task in the VPC's public subnets (2 vCPU, one Locust process per vCPU; `loadgen_cpu`/`loadgen_memory` change it). It builds and pushes the `clinic-loadgen` image from `locust/`, starts the task, streams Locust's output into the log pane, and downloads the results into `results/local/<name>-<UTC>/`, the same folder a laptop run writes, by way of the results bucket. `--host` defaults to the ALB, and the slot table's size to the last seed. Stopping the wizard stops the task. The task reaches the ALB from a public IP, so the ALB must allow it: keep `allowed_cidrs` open (the default) for in-region runs. A laptop run adds ~30 ms of network to every request (measured: median 32 ms from Boston); from inside the region the numbers show the system.
 
 **Settings** live in `infra/terraform/clinic.auto.tfvars.json` (gitignored), which Terraform loads by itself. Change them with `./setup.sh settings` (menu) or `./setup.sh deploy --set NAME=VALUE`.
 
@@ -125,6 +129,7 @@ All in [`terraform/variables.tf`](terraform/variables.tf). The ones experiments 
 | `hold_mode` | `conditional` | `HOLD_MODE` for E2: `conditional`, `naive`, `lock` |
 | `booking_cpu` / `booking_memory` | 256 / 512 | Task size, same as the HW9 baselines |
 | `store_backend` | `dynamodb` | `dynamodb` or `raft` |
+| `cache_ttl_ms` | not set | E3: slot-list cache lifetime in ms, passed as `CACHE_TTL_MS` |
 | `extra_env` | `{}` | Extra env vars for the booking container |
 | `health_check_interval` / `_unhealthy_threshold` | 30 / 2 | ALB health check (E5) |
 | `deregistration_delay` | 30 | Seconds the ALB keeps draining a removed task |
