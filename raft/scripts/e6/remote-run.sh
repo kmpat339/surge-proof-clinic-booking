@@ -14,7 +14,7 @@ aws s3 cp "$ROOT/raft/scripts/e6/run-e6.sh" "s3://$BUCKET/scripts/run-e6.sh" --o
 ENVS="RAFT_COST=$RAFT_COST PG_NAME=${PG_NAME:-postgres} PG_COST=${PG_COST:-0}"
 [ -n "${PG_URL:-}" ] && ENVS="$ENVS DATABASE_URL='$PG_URL'"
 for k in STAGE WARMUP WORKERS RATES SURGE WINDOW; do [ -n "${!k:-}" ] && ENVS="$ENVS $k=${!k}"; done
-CMD="aws s3 cp s3://$BUCKET/scripts/run-e6.sh /usr/local/bin/run-e6.sh && chmod +x /usr/local/bin/run-e6.sh && source /etc/profile.d/e6.sh && $ENVS run-e6.sh $*"
+CMD="aws s3 cp s3://$BUCKET/scripts/run-e6.sh /usr/local/bin/run-e6.sh && sed -i 's/\r$//' /usr/local/bin/run-e6.sh && chmod +x /usr/local/bin/run-e6.sh && source /etc/profile.d/e6.sh && $ENVS run-e6.sh $*"
 CID=$(aws ssm send-command --region "$REGION" --instance-ids "$LG" --document-name AWS-RunShellScript \
   --timeout-seconds 28800 --parameters "{\"commands\":[\"$CMD\"],\"executionTimeout\":[\"28800\"]}" \
   --query Command.CommandId --output text)

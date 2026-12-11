@@ -39,7 +39,8 @@ resource "aws_instance" "lg" {
     http_put_response_hop_limit = 2
   }
 
-  user_data = templatefile("${path.module}/../../templates/loadgen.sh.tftpl", {
+  # CRs removed: a Windows checkout (core.autocrlf) gives "bash\r" and the boot script never runs.
+  user_data = replace(templatefile("${path.module}/../../templates/loadgen.sh.tftpl", {
     region         = var.region
     registry       = var.registry
     loadgen_image  = var.loadgen_image
@@ -47,7 +48,7 @@ resource "aws_instance" "lg" {
     results_bucket = var.results_bucket
     dynamodb_table = var.dynamodb_table
     stack_name     = var.name
-  })
+  }), "\r", "")
   user_data_replace_on_change = true
 
   tags = { Name = "${var.name}-loadgen-${count.index + 1}", Role = "loadgen" }

@@ -35,7 +35,7 @@ foreach ($k in "PG_NAME", "PG_COST", "STAGE", "WARMUP", "WORKERS", "RATES", "SUR
   $v = [Environment]::GetEnvironmentVariable($k)
   if ($v) { $envs += " $k='$v'" }
 }
-$cmd = "aws s3 cp s3://$Bucket/scripts/run-e6.sh /usr/local/bin/run-e6.sh --only-show-errors && chmod +x /usr/local/bin/run-e6.sh && " +
+$cmd = "aws s3 cp s3://$Bucket/scripts/run-e6.sh /usr/local/bin/run-e6.sh --only-show-errors && sed -i 's/\r$//' /usr/local/bin/run-e6.sh && chmod +x /usr/local/bin/run-e6.sh && " +
   "nohup env $envs /usr/local/bin/run-e6.sh $($Phases -join ' ') > /results/e6-$stamp.log 2>&1 < /dev/null & echo started"
 Invoke-Ssm $cmd
 Write-Host "E6 $($Phases -join ' ') started on $LG. Follow: .\raft\scripts\e6\remote-run.ps1 -Log ; results: .\raft\scripts\e6\remote-run.ps1 -Fetch"

@@ -25,10 +25,11 @@ resource "aws_instance" "mon" {
     volume_size = 20
   }
 
-  user_data = templatefile("${path.module}/../../templates/monitoring.sh.tftpl", {
+  # CRs removed: a Windows checkout (core.autocrlf) gives "bash\r" and the boot script never runs.
+  user_data = replace(templatefile("${path.module}/../../templates/monitoring.sh.tftpl", {
     raft_targets = join(",", [for ip in var.node_ips : "'${ip}:7000'"])
     api_targets  = var.api_on_nodes ? join(",", [for ip in var.node_ips : "'${ip}:8080'"]) : ""
-  })
+  }), "\r", "")
   user_data_replace_on_change = true
 
   tags = { Name = "${var.name}-monitoring", Role = "monitoring" }

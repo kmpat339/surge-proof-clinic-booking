@@ -79,7 +79,8 @@ resource "aws_instance" "node" {
     }
   }
 
-  user_data = templatefile("${path.module}/../../templates/raftnode.sh.tftpl", {
+  # CRs removed: a Windows checkout (core.autocrlf) gives "bash\r" and the boot script never runs.
+  user_data = replace(templatefile("${path.module}/../../templates/raftnode.sh.tftpl", {
     region      = var.region
     registry    = var.registry
     raft_image  = var.raft_image
@@ -94,7 +95,7 @@ resource "aws_instance" "node" {
     preferred   = var.preferred_leader
     admin       = var.admin_endpoints
     gomemlimit  = var.gomemlimit_mb
-  })
+  }), "\r", "")
   user_data_replace_on_change = true
 
   tags = { Name = "${var.name}-${each.key}", Role = "raft-node", RaftID = each.key }
