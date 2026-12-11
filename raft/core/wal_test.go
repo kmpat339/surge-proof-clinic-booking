@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -73,7 +74,7 @@ func TestWALTruncateThenAppend(t *testing.T) {
 // drop it, keep everything before it, and keep appending correctly.
 func TestWALTornTail(t *testing.T) {
 	dir := t.TempDir()
-	w, _, err := OpenWAL(dir, false)
+	w, _, err := openWAL(dir, false, DefaultSegmentBytes, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +85,7 @@ func TestWALTornTail(t *testing.T) {
 	info, _ := os.Stat(path)
 	must(t, os.Truncate(path, info.Size()-3)) // cut the last record short
 
-	w, rec, err := OpenWAL(dir, false)
+	w, rec, err := openWAL(dir, false, DefaultSegmentBytes, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +95,7 @@ func TestWALTornTail(t *testing.T) {
 	must(t, w.Append(entries(3, 3, 2)))
 	must(t, w.Close())
 
-	w, rec, err = OpenWAL(dir, false)
+	w, rec, err = openWAL(dir, false, DefaultSegmentBytes, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +136,7 @@ func must(t *testing.T, err error) {
 // in order, including hard states written in different segments.
 func TestWALSegmentsRollAndRecover(t *testing.T) {
 	dir := t.TempDir()
-	w, _, err := openWAL(dir, false, 256)
+	w, _, err := openWAL(dir, false, 256, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +153,7 @@ func TestWALSegmentsRollAndRecover(t *testing.T) {
 	}
 	must(t, w.Close())
 
-	w, rec, err := openWAL(dir, false, 256)
+	w, rec, err := openWAL(dir, false, 256, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +167,7 @@ func TestWALSegmentsRollAndRecover(t *testing.T) {
 // snapshot plus the entries after it. The hard state survives deletion.
 func TestWALCompactDeletesOldSegments(t *testing.T) {
 	dir := t.TempDir()
-	w, _, err := openWAL(dir, false, 256)
+	w, _, err := openWAL(dir, false, 256, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +185,7 @@ func TestWALCompactDeletesOldSegments(t *testing.T) {
 	must(t, w.Append(entries(101, 102, 4)))
 	must(t, w.Close())
 
-	w, rec, err := openWAL(dir, false, 256)
+	w, rec, err := openWAL(dir, false, 256, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +207,7 @@ func TestWALCompactDeletesOldSegments(t *testing.T) {
 // cancelled entries 8-10 of term 1 after a restart.
 func TestWALCompactNeverResurrectsTruncatedEntries(t *testing.T) {
 	dir := t.TempDir()
-	w, _, err := openWAL(dir, false, 1<<20)
+	w, _, err := openWAL(dir, false, 1<<20, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +221,7 @@ func TestWALCompactNeverResurrectsTruncatedEntries(t *testing.T) {
 	must(t, w.Compact(7))
 	must(t, w.Close())
 
-	w, rec, err := openWAL(dir, false, 1<<20)
+	w, rec, err := openWAL(dir, false, 1<<20, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +276,7 @@ func TestWALResetToMissingSnapshotIsCorrupt(t *testing.T) {
 // A torn record can only be at the end of the newest segment.
 func TestWALTornOlderSegmentIsCorrupt(t *testing.T) {
 	dir := t.TempDir()
-	w, _, err := openWAL(dir, false, 1<<20)
+	w, _, err := openWAL(dir, false, 1<<20, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +288,7 @@ func TestWALTornOlderSegmentIsCorrupt(t *testing.T) {
 	path := filepath.Join(dir, segName(0))
 	info, _ := os.Stat(path)
 	must(t, os.Truncate(path, info.Size()-3))
-	if _, _, err := openWAL(dir, false, 1<<20); !errors.Is(err, ErrWALCorrupt) {
+	if _, _, err := openWAL(dir, false, 1<<20, false); !errors.Is(err, ErrWALCorrupt) {
 		t.Fatalf("want ErrWALCorrupt, got %v", err)
 	}
 }
@@ -334,5 +335,101 @@ func TestSnapshotFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, snapName(20)+".tmp")); !os.IsNotExist(err) {
 		t.Fatal("temp file not removed")
+	}
+}
+
+// With preallocation, a crash mid-write leaves part of the last record and
+// zeros after it (the rest was never written). Recovery cuts it, keeps the
+// segment preallocated, and appends after it.
+func TestWALPreallocatedTornTail(t *testing.T) {
+	if !canPreallocate {
+		t.Skip("no preallocation on this OS")
+	}
+	dir := t.TempDir()
+	const seg = 1 << 20
+	w, _, err := openWAL(dir, false, seg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	must(t, w.Append(entries(1, 3, 1)))
+	must(t, w.Sync())
+	end := w.size
+	must(t, w.Close())
+	path := filepath.Join(dir, segName(0))
+	if info, _ := os.Stat(path); info.Size() != seg {
+		t.Skipf("filesystem did not preallocate (size %d)", info.Size())
+	}
+	b, _ := os.ReadFile(path)
+	for i := end - 4; i < end; i++ {
+		b[i] = 0 // the last bytes of record 3 never reached the disk
+	}
+	must(t, os.WriteFile(path, b, 0o644))
+
+	w, rec, err := openWAL(dir, false, seg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.Entries) != 2 {
+		t.Fatalf("want 2 entries after the torn write, got %v", rec.Entries)
+	}
+	must(t, w.Append(entries(3, 4, 2)))
+	must(t, w.Close())
+	if info, _ := os.Stat(path); info.Size() != seg {
+		t.Fatalf("segment no longer preallocated: %d bytes", info.Size())
+	}
+	w, rec, err = openWAL(dir, false, seg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if len(rec.Entries) != 4 || rec.Entries[3].Term != 2 {
+		t.Fatalf("entries = %v", rec.Entries)
+	}
+}
+
+// Damage followed by real records is corruption even in a preallocated
+// segment: the zeros at the end must not hide it.
+func TestWALPreallocatedCorruptMiddle(t *testing.T) {
+	dir := t.TempDir()
+	w, _, err := openWAL(dir, false, 1<<20, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	must(t, w.Append(entries(1, 3, 1)))
+	must(t, w.Close())
+	path := filepath.Join(dir, segName(0))
+	b, _ := os.ReadFile(path)
+	b[walHeaderSize+2] ^= 0xFF
+	must(t, os.WriteFile(path, b, 0o644))
+	if _, _, err := openWAL(dir, false, 1<<20, true); !errors.Is(err, ErrWALCorrupt) {
+		t.Fatalf("want ErrWALCorrupt, got %v", err)
+	}
+}
+
+// BenchmarkWALAppendSync measures one durable group commit: a 4 KB batch
+// appended and synced, with and without preallocated segments (on Linux the
+// preallocated case uses fdatasync with no size change). Run with:
+//
+//	go test ./raft/core/ -run x -bench WALAppendSync -benchtime 2000x
+func BenchmarkWALAppendSync(b *testing.B) {
+	for _, pre := range []bool{false, true} {
+		b.Run(fmt.Sprintf("prealloc=%v", pre), func(b *testing.B) {
+			w, _, err := openWAL(b.TempDir(), true, DefaultSegmentBytes, pre)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer w.Close()
+			e := []Entry{{Term: 1, Data: make([]byte, 4096)}}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				e[0].Index = uint64(i + 1)
+				if err := w.Append(e); err != nil {
+					b.Fatal(err)
+				}
+				if err := w.Sync(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

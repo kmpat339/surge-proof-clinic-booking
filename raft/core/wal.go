@@ -38,6 +38,13 @@ import (
 //   - snapshot:  "the log was reset to snapshot N" (a follower installed a
 //     snapshot from the leader; every entry before this record is gone)
 //
+// Durable writes use fdatasync on preallocated segments (Linux): each new
+// segment is extended to SegmentBytes of zeros up front, so an append never
+// changes the file size and fdatasync flushes only the data, not inode
+// metadata. A zero record header therefore marks the end of the log. Recovery
+// tells a torn write from corruption by what follows it: only zeros (never
+// written) means torn; real records after a bad one means corruption.
+//
 // Segments are what make compaction cheap (the same design as etcd's WAL).
 // When a segment reaches SegmentBytes, writing moves to a new one, which
 // starts with the current HardState. Once a snapshot at index S is durable,
@@ -73,6 +80,7 @@ var ErrWALCorrupt = errors.New("core: WAL corrupt")
 type WAL struct {
 	dir      string
 	doFsync  bool // false only in tests and in a "no fsync" experiment setting
+	prealloc bool // preallocate segments (Linux; see dataSync)
 	segBytes int64
 	segs     []walSegment // oldest first; the last one is being written
 	f        *os.File
@@ -103,10 +111,10 @@ type Recovered struct {
 // OpenWAL opens (or creates) the WAL in dir and replays it, with the default
 // segment size. doFsync=false skips fsync (faster, not crash-safe; tests only).
 func OpenWAL(dir string, doFsync bool) (*WAL, Recovered, error) {
-	return openWAL(dir, doFsync, DefaultSegmentBytes)
+	return openWAL(dir, doFsync, DefaultSegmentBytes, true)
 }
 
-func openWAL(dir string, doFsync bool, segBytes int64) (*WAL, Recovered, error) {
+func openWAL(dir string, doFsync bool, segBytes int64, prealloc bool) (*WAL, Recovered, error) {
 	if segBytes <= 0 {
 		segBytes = DefaultSegmentBytes
 	}
@@ -133,7 +141,7 @@ func openWAL(dir string, doFsync bool, segBytes int64) (*WAL, Recovered, error) 
 		p.rec.Snapshot = snap
 		p.base, p.snapIdx = snap.Index, snap.Index
 	}
-	w := &WAL{dir: dir, doFsync: doFsync, segBytes: segBytes}
+	w := &WAL{dir: dir, doFsync: doFsync, segBytes: segBytes, prealloc: prealloc && canPreallocate}
 	var goodSize int64
 	for i, seq := range seqs {
 		last := i == len(seqs)-1
@@ -163,9 +171,21 @@ func openWAL(dir string, doFsync bool, segBytes int64) (*WAL, Recovered, error) 
 	if err != nil {
 		return nil, Recovered{}, err
 	}
+	// Cut everything after the last good record (a torn write, or old
+	// preallocated zeros), then reserve the segment's space again.
 	if err := f.Truncate(goodSize); err != nil {
 		f.Close()
 		return nil, Recovered{}, err
+	}
+	if w.prealloc && goodSize < segBytes {
+		if err := preallocate(f, segBytes); err != nil {
+			f.Close()
+			return nil, Recovered{}, err
+		}
+		if err := f.Sync(); err != nil { // the new size must be durable once
+			f.Close()
+			return nil, Recovered{}, err
+		}
 	}
 	if _, err := f.Seek(goodSize, io.SeekStart); err != nil {
 		f.Close()
@@ -196,6 +216,33 @@ func listSegments(dir string) ([]uint64, error) {
 	return seqs, nil
 }
 
+// maxRecordBytes bounds one record (a batch of entries is far smaller); a
+// larger length in a header can only be damage.
+const maxRecordBytes = 1 << 30
+
+func isZero(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// restIsZero reports whether everything left in r is zero bytes.
+func restIsZero(r *bufio.Reader) bool {
+	buf := make([]byte, 64<<10)
+	for {
+		n, err := r.Read(buf)
+		if !isZero(buf[:n]) {
+			return false
+		}
+		if err != nil {
+			return true
+		}
+	}
+}
+
 // replayer rebuilds the hard state and the log from WAL records.
 type replayer struct {
 	rec      Recovered
@@ -215,8 +262,15 @@ func (p *replayer) replayFile(path string, last bool) (int64, error) {
 	r := bufio.NewReaderSize(f, 1<<20)
 	var off int64
 	hdr := make([]byte, walHeaderSize)
-	torn := func(what string) (int64, error) {
-		if last {
+	// torn decides what a damaged or missing record at off means. If nothing
+	// but zeros follows, nothing after it was ever written: in the newest
+	// segment that is a torn final write (cut it); in an older segment it can
+	// only be the preallocated end. Real data after damage is corruption.
+	torn := func(what string, rest *bufio.Reader) (int64, error) {
+		if !restIsZero(rest) {
+			return off, fmt.Errorf("%w: %s at offset %d of %s, with data after it", ErrWALCorrupt, what, off, filepath.Base(path))
+		}
+		if last || what == "end of log" {
 			return off, nil
 		}
 		return off, fmt.Errorf("%w: %s at offset %d of %s, which is not the newest segment", ErrWALCorrupt, what, off, filepath.Base(path))
@@ -226,25 +280,26 @@ func (p *replayer) replayFile(path string, last bool) (int64, error) {
 			if err == io.EOF {
 				return off, nil // clean end on a record boundary
 			}
-			return torn("partial header")
+			return torn("partial header", r)
+		}
+		if isZero(hdr) {
+			return torn("end of log", r) // preallocated space: nothing written here yet
 		}
 		crc := binary.BigEndian.Uint32(hdr[0:4])
 		n := binary.BigEndian.Uint32(hdr[4:8])
 		typ := hdr[8]
+		if typ == 0 || int64(n) > maxRecordBytes {
+			return torn("bad header", r)
+		}
 		payload := make([]byte, n)
 		if _, err := io.ReadFull(r, payload); err != nil {
-			return torn("partial record")
+			return torn("partial record", r)
 		}
 		h := crc32.New(crcTable)
 		h.Write([]byte{typ})
 		h.Write(payload)
 		if h.Sum32() != crc {
-			// A bad CRC on the very last record is a torn write; anything
-			// after it means real corruption.
-			if _, err := r.Peek(1); err == io.EOF {
-				return torn("bad checksum")
-			}
-			return off, fmt.Errorf("%w: bad checksum at offset %d of %s", ErrWALCorrupt, off, filepath.Base(path))
+			return torn("bad checksum", r)
 		}
 		if err := p.record(typ, payload); err != nil {
 			return off, fmt.Errorf("%w (offset %d of %s)", err, off, filepath.Base(path))
@@ -310,6 +365,12 @@ func (w *WAL) createSegment(seq uint64) error {
 	if err != nil {
 		return err
 	}
+	if w.prealloc {
+		if err := preallocate(f, w.segBytes); err != nil {
+			f.Close()
+			return err
+		}
+	}
 	w.f, w.w, w.size = f, bufio.NewWriterSize(f, 1<<20), 0
 	w.segs = append(w.segs, walSegment{seq: seq})
 	if w.hs != (HardState{}) {
@@ -317,10 +378,15 @@ func (w *WAL) createSegment(seq uint64) error {
 			return err
 		}
 	}
-	if err := w.flushSync(); err != nil {
+	if err := w.w.Flush(); err != nil {
 		return err
 	}
 	if w.doFsync {
+		// A full fsync once, so the new (preallocated) size is durable; after
+		// this, fdatasync is enough for every append.
+		if err := w.f.Sync(); err != nil {
+			return err
+		}
 		return syncDir(w.dir)
 	}
 	return nil
@@ -430,7 +496,7 @@ func (w *WAL) flushSync() error {
 	if !w.doFsync {
 		return nil
 	}
-	return w.f.Sync()
+	return dataSync(w.f)
 }
 
 // roll makes the active segment durable, closes it, and starts the next one.

@@ -238,7 +238,7 @@ func NewNode(cfg Config, tr Transport) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	wal, rec, err := openWAL(cfg.DataDir, cfg.Fsync, cfg.SegmentBytes)
+	wal, rec, err := openWAL(cfg.DataDir, cfg.Fsync, cfg.SegmentBytes, !cfg.DisablePreallocate)
 	if err != nil {
 		return nil, err
 	}

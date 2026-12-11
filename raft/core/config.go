@@ -36,6 +36,9 @@ type Config struct {
 	// SegmentBytes is the size at which the WAL moves to a new segment file.
 	// Only whole segments are deleted after a snapshot.
 	SegmentBytes int64
+	// DisablePreallocate turns off WAL segment preallocation (on by default
+	// on Linux, where it lets fdatasync skip metadata). For the E6 ablation.
+	DisablePreallocate bool
 	// SnapshotKeep is how many log entries the leader keeps in memory below a
 	// new snapshot, so a follower that is only slightly behind gets entries
 	// instead of a whole snapshot.

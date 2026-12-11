@@ -62,6 +62,7 @@ func run(log *slog.Logger) error {
 		snapEvery  = flag.Int("snapshot-entries", envInt("SNAPSHOT_ENTRIES", 0), "snapshot after this many log entries (0 = default 50000, -1 = never) [SNAPSHOT_ENTRIES]")
 		snapMB     = flag.Int("snapshot-mb", envInt("SNAPSHOT_MB", 0), "snapshot after this many MB of log (0 = default 128) [SNAPSHOT_MB]")
 		segmentMB  = flag.Int("wal-segment-mb", envInt("WAL_SEGMENT_MB", 0), "WAL segment file size in MB (0 = default 64) [WAL_SEGMENT_MB]")
+		prealloc   = flag.Bool("wal-prealloc", envBool("WAL_PREALLOC", true), "preallocate WAL segments so fdatasync skips metadata (Linux) [WAL_PREALLOC]")
 	)
 	flag.Parse()
 
@@ -95,7 +96,7 @@ func run(log *slog.Logger) error {
 		ID: *id, Peers: wire.PeerIDs(rp), DataDir: *dataDir, Fsync: *fsync,
 		HeartbeatInterval: *heartbeat, ElectionTimeout: *election,
 		DisablePreVote: !*preVote, DisableCheckQuorum: !*quorum,
-		SegmentBytes: int64(*segmentMB) << 20, PreferredLeader: *preferred,
+		SegmentBytes: int64(*segmentMB) << 20, PreferredLeader: *preferred, DisablePreallocate: !*prealloc,
 		Logf: func(format string, args ...any) { log.Info(fmt.Sprintf(format, args...), "event", "raft") },
 	}
 	coreMetrics := server.NewCoreMetrics()
