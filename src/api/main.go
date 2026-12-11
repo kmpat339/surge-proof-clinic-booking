@@ -113,16 +113,21 @@ func newRouter(s *server, logger *slog.Logger) *gin.Engine {
 // newStore builds the slot store named by the STORE_BACKEND env var:
 //   - "memory" (default when unset): in-memory demo slots, for laptops, one server only
 //   - "dynamodb": the table in TABLE_NAME (required). DYNAMODB_ENDPOINT, if set,
-//     points at DynamoDB Local instead of AWS
+//     points at DynamoDB Local instead of AWS. HOLD_MODE picks E2's hold approach
 //   - "raft": placeholder until the Raft store is wired in (E6)
 //
-// Output: the store, the backend name (for the startup log), or an error.
+// Output: the store, a description for the startup log, or an error.
 func newStore(ctx context.Context) (slotstore.Store, string, error) {
 	switch backend := os.Getenv("STORE_BACKEND"); backend {
 	case "", "memory":
+		// E2's naive/lock modes only exist for DynamoDB; refuse them here so a run
+		// can't silently use the normal hold while claiming to test another mode
+		if mode := os.Getenv("HOLD_MODE"); mode != "" && mode != "conditional" {
+			return nil, "", fmt.Errorf("HOLD_MODE=%s needs STORE_BACKEND=dynamodb", mode)
+		}
 		// demo size comes from the env, so load tests can ask for more slots (single task only)
 		clinics, perType := envInt("SEED_CLINICS", 3), envInt("SEED_SLOTS_PER_TYPE", 8)
-		return memstore.New(demoSlots(clinics, perType)), "memory", nil
+		return memstore.New(slotstore.DemoSlots(clinics, perType)), "memory", nil
 	case "dynamodb":
 		table := os.Getenv("TABLE_NAME")
 		if table == "" {
@@ -132,7 +137,11 @@ func newStore(ctx context.Context) (slotstore.Store, string, error) {
 		if err != nil {
 			return nil, "", err
 		}
-		return dynamostore.New(db, table), "dynamodb", nil
+		store, mode, err := withHoldMode(dynamostore.New(db, table))
+		if err != nil {
+			return nil, "", err
+		}
+		return store, "dynamodb, hold_mode=" + mode, nil
 	case "raft":
 		// placeholder: Nishit's Raft client (a slotstore.Store that talks to the
 		// Raft nodes) gets plugged in here for E6
@@ -274,30 +283,6 @@ func requestLog(logger *slog.Logger) gin.HandlerFunc {
 			"error", c.Errors.String(),
 		)
 	}
-}
-
-// demoSlots builds sample slots for the in-memory store: clinics x 2 types, perType
-// slots each, every 15 minutes from 9:00 on Dec 14 2026. All start open.
-// The defaults (3 clinics, 8 per type = 48 slots) suit a demo; load tests set
-// SEED_CLINICS and SEED_SLOTS_PER_TYPE for more (e.g. 50 x 10 = 1,000 slots).
-func demoSlots(clinics, perType int) []slotstore.Slot {
-	day := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
-	var slots []slotstore.Slot
-	for c := 1; c <= clinics; c++ {
-		for t, apptType := range []string{"covid-vaccine", "flu-shot"} {
-			for i := 0; i < perType; i++ {
-				start := day.Add(time.Duration(t*perType+i) * 15 * time.Minute) // types get different times
-				slots = append(slots, slotstore.Slot{
-					ClinicID: fmt.Sprintf("clinic-%d", c),
-					SlotID:   start.Format("2006-01-02T15:04"), // Go's layout for "YYYY-MM-DDTHH:MM"
-					Type:     apptType,
-					Start:    start,
-					Status:   slotstore.StatusOpen,
-				})
-			}
-		}
-	}
-	return slots
 }
 
 // envInt reads a positive whole number from the environment, or returns def.
