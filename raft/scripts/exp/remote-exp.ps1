@@ -20,12 +20,21 @@ $Bucket = terraform "-chdir=$TF" output -raw results_bucket
 $LG = (terraform "-chdir=$TF" output -json loadgen | ConvertFrom-Json).instance_ids[0]
 
 function Invoke-Ssm([string]$Command) {
-  $params = Join-Path $env:TEMP "ssm-params.json"
-  @{ commands = @($Command) } | ConvertTo-Json -Compress | Set-Content -Encoding ascii $params
-  $cid = aws ssm send-command --region $Region --instance-ids $LG --document-name AWS-RunShellScript `
-    --parameters "file://$params" --query Command.CommandId --output text
-  aws ssm wait command-executed --region $Region --command-id $cid --instance-id $LG 2>$null
-  aws ssm get-command-invocation --region $Region --command-id $cid --instance-id $LG --query StandardOutputContent --output text
+  # aws writes progress and waiter messages to stderr; in Windows PowerShell 5
+  # that is a terminating error under "Stop", so relax it for these calls.
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    $params = Join-Path $env:TEMP "ssm-params.json"
+    @{ commands = @($Command) } | ConvertTo-Json -Compress | Set-Content -Encoding ascii $params
+    $cid = aws ssm send-command --region $Region --instance-ids $LG --document-name AWS-RunShellScript `
+      --parameters "file://$params" --query Command.CommandId --output text
+    if (-not $cid) { throw "ssm send-command failed (is the load generator up and registered with SSM?)" }
+    aws ssm wait command-executed --region $Region --command-id $cid --instance-id $LG 2>&1 | Out-Null
+    $r = aws ssm get-command-invocation --region $Region --command-id $cid --instance-id $LG --output json | ConvertFrom-Json
+    if ($r.StandardOutputContent) { Write-Host $r.StandardOutputContent }
+    if ($r.Status -ne "Success") { Write-Host "[$($r.Status)] $($r.StandardErrorContent)" }
+  } finally { $ErrorActionPreference = $prev }
 }
 
 if ($Log) { Invoke-Ssm 'tail -n 60 "$(ls -t /results/exp-*.log | head -1)"'; return }
