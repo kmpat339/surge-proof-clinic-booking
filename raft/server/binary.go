@@ -129,7 +129,7 @@ func (s *Server) binHandle(req *wire.BinRequest) []byte {
 			break
 		}
 		var h slotstore.Hold
-		h, err = s.repFor(req.ClinicID).Hold(ctx, req.ClinicID, req.SlotID, req.PatientID, req.IdempotencyKey)
+		h, err = s.repForHold(req.ClinicID, req.SlotID, req.PatientID).Hold(ctx, req.ClinicID, req.SlotID, req.PatientID, req.IdempotencyKey)
 		resp.Receipt = wire.Receipt{ClinicID: h.ClinicID, SlotID: h.SlotID, PatientID: h.PatientID, ExpiresAt: h.ExpiresAt}
 	case wire.BinConfirm, wire.BinRelease:
 		if req.ClinicID == "" || req.SlotID == "" || req.PatientID == "" {
@@ -138,9 +138,9 @@ func (s *Server) binHandle(req *wire.BinRequest) []byte {
 		}
 		h := slotstore.Hold{ClinicID: req.ClinicID, SlotID: req.SlotID, PatientID: req.PatientID, ExpiresAt: req.ExpiresAt}
 		if req.Op == wire.BinConfirm {
-			err = s.repFor(req.ClinicID).Confirm(ctx, h)
+			err = s.repForHold(req.ClinicID, req.SlotID, req.PatientID).Confirm(ctx, h)
 		} else {
-			err = s.repFor(req.ClinicID).Release(ctx, h)
+			err = s.repForHold(req.ClinicID, req.SlotID, req.PatientID).Release(ctx, h)
 		}
 	case wire.BinList:
 		if req.ClinicID == "" || req.Type == "" {

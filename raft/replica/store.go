@@ -108,3 +108,13 @@ func (r *Replica) submitAll(ctx context.Context, cmds []booking.Command) error {
 	}
 	return first
 }
+
+// Escrow applies one escrow command (CmdEscrowDebit, Credit or Settle, or a
+// SeedPool for a share) through this group's log.
+func (r *Replica) Escrow(ctx context.Context, cmd booking.Command) error {
+	res, err := r.Submit(ctx, cmd)
+	if err != nil {
+		return err
+	}
+	return res.Code.Err()
+}

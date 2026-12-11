@@ -29,7 +29,9 @@ import (
 	"time"
 
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/booking"
+	rclient "github.com/kmpat339/surge-proof-clinic-booking/raft/client"
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/core"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/escrow"
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/replica"
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/server"
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/wire"
@@ -162,6 +164,23 @@ func run(log *slog.Logger) error {
 		defer bln.Close()
 		srv.BinAddr = advertise(*binAdv, bln.Addr().String(), ap[*id])
 		go srv.ServeBinary(bln)
+	}
+	if n > 1 {
+		// Escrowed dose pools: the node leading group 0 moves doses between
+		// the groups' shares (raft/escrow).
+		var apis []string
+		for _, pid := range peerIDs {
+			apis = append(apis, ap[pid])
+		}
+		cl, err := rclient.New(rclient.Config{Nodes: apis})
+		if err != nil {
+			return err
+		}
+		rb := &escrow.Rebalancer{Client: cl, View: func() []wire.EscrowGroup { return server.EscrowView(reps) },
+			Active: func() bool { return nodes[0].Status().Role == core.Leader }}
+		rctx, rcancel := context.WithCancel(context.Background())
+		defer rcancel()
+		go rb.Run(rctx)
 	}
 	httpSrv := &http.Server{Addr: *apiListen, Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second}
 	httpErr := make(chan error, 1)

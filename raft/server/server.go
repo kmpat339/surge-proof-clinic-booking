@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -76,6 +77,12 @@ func (s *Server) repFor(clinic string) *replica.Replica {
 	return s.reps[wire.GroupOf(clinic, len(s.reps))]
 }
 
+// repForHold returns the group a hold, confirm or release goes to (the
+// patient's share for an escrowed pool; see wire.RouteGroup).
+func (s *Server) repForHold(clinic, slot, patient string) *replica.Replica {
+	return s.reps[wire.RouteGroup(clinic, slot, patient, len(s.reps))]
+}
+
 // Handler returns the HTTP routes.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -88,6 +95,8 @@ func (s *Server) Handler() http.Handler {
 	route("POST "+wire.PathPolicy, s.policy)
 	route("GET "+wire.PathStatus, s.status)
 	route("GET "+wire.PathExport, s.export)
+	route("POST "+wire.PathEscrow, s.escrow)
+	route("GET "+wire.PathEscrow, s.escrowState)
 	// Not counted in http_requests_total (scrapes and health checks are noise).
 	mux.Handle("GET "+wire.PathMetrics, s.registry().Handler())
 	if s.Admin != nil {
@@ -149,7 +158,7 @@ func (s *Server) hold(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := s.ctx(r)
 	defer cancel()
-	h, err := s.repFor(req.ClinicID).Hold(ctx, req.ClinicID, req.SlotID, req.PatientID, req.IdempotencyKey)
+	h, err := s.repForHold(req.ClinicID, req.SlotID, req.PatientID).Hold(ctx, req.ClinicID, req.SlotID, req.PatientID, req.IdempotencyKey)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -173,9 +182,9 @@ func (s *Server) receipt(t booking.CmdType, okStatus string) http.HandlerFunc {
 		h := slotstore.Hold{ClinicID: rc.ClinicID, SlotID: rc.SlotID, PatientID: rc.PatientID, ExpiresAt: rc.ExpiresAt}
 		var err error
 		if t == booking.CmdConfirm {
-			err = s.repFor(rc.ClinicID).Confirm(ctx, h)
+			err = s.repForHold(rc.ClinicID, rc.SlotID, rc.PatientID).Confirm(ctx, h)
 		} else {
-			err = s.repFor(rc.ClinicID).Release(ctx, h)
+			err = s.repForHold(rc.ClinicID, rc.SlotID, rc.PatientID).Release(ctx, h)
 		}
 		if err != nil {
 			s.fail(w, err)
@@ -355,4 +364,72 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(v)
+}
+
+// escrow applies one escrow step in one group (see booking/escrow.go).
+func (s *Server) escrow(w http.ResponseWriter, r *http.Request) {
+	var req wire.EscrowRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if req.Group < 0 || req.Group >= len(s.reps) || req.Clinic == "" || req.Pool == "" {
+		s.fail(w, errBad("escrow needs a valid group, clinic_id and pool_id"))
+		return
+	}
+	cmd, err := EscrowCommand(req)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	ctx, cancel := s.ctx(r)
+	defer cancel()
+	if err := s.reps[req.Group].Escrow(ctx, cmd); err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, wire.OK{Status: "ok"})
+}
+
+// escrowState reports every group's escrow shares and pending transfers as
+// this node's replicas see them.
+func (s *Server) escrowState(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, EscrowView(s.reps))
+}
+
+// EscrowView reads the escrow state of every group from local replicas.
+func EscrowView(reps []*replica.Replica) []wire.EscrowGroup {
+	out := make([]wire.EscrowGroup, len(reps))
+	for g, rep := range reps {
+		shares, outgoing := rep.FSM().EscrowState()
+		out[g] = wire.EscrowGroup{Group: g, Shares: []wire.EscrowShare{}, Outgoing: []wire.EscrowTransfer{}}
+		for _, sh := range shares {
+			out[g].Shares = append(out[g].Shares, wire.EscrowShare{Clinic: sh.Clinic, Pool: sh.Pool, Total: sh.Total, Remaining: sh.Remaining})
+		}
+		for _, t := range outgoing {
+			out[g].Outgoing = append(out[g].Outgoing, wire.EscrowTransfer{ID: t.ID, Clinic: t.Clinic, Pool: t.Pool, Doses: t.Doses, Target: t.Target})
+		}
+	}
+	return out
+}
+
+// EscrowCommand turns an escrow request into its log command.
+func EscrowCommand(req wire.EscrowRequest) (booking.Command, error) {
+	cmd := booking.Command{Clinic: req.Clinic, ID: req.Pool, Total: req.Doses, IdemKey: req.Transfer,
+		Patient: strconv.Itoa(req.Target), ApptTyp: req.Type, Start: req.Start}
+	switch req.Op {
+	case "seed":
+		cmd.Type = booking.CmdSeedPool
+	case "debit":
+		cmd.Type = booking.CmdEscrowDebit
+	case "credit":
+		cmd.Type = booking.CmdEscrowCredit
+	case "settle":
+		cmd.Type = booking.CmdEscrowSettle
+	default:
+		return cmd, errBad("op must be seed, debit, credit or settle")
+	}
+	if req.Op != "seed" && req.Transfer == "" {
+		return cmd, errBad("transfer id required")
+	}
+	return cmd, nil
 }

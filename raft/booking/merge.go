@@ -21,6 +21,7 @@ func MergeDumps(ds []Dump) Dump {
 		}
 		out.Slots = append(out.Slots, d.Slots...)
 		out.Pools = append(out.Pools, d.Pools...)
+		out.EscrowInTransit += d.EscrowInTransit
 		out.ActiveHolds += d.ActiveHolds
 		out.IdemRecords += d.IdemRecords
 		out.Stats.HoldsGranted += d.Stats.HoldsGranted
@@ -36,5 +37,22 @@ func MergeDumps(ds []Dump) Dump {
 	sort.Slice(out.Pools, func(i, j int) bool {
 		return key(out.Pools[i].Clinic, out.Pools[i].ID) < key(out.Pools[j].Clinic, out.Pools[j].ID)
 	})
+	// An escrowed pool has a share in every group: add them back into one
+	// pool. Doses in transit count toward its total (they belong to it).
+	merged := out.Pools[:0]
+	for _, p := range out.Pools {
+		if n := len(merged); n > 0 && merged[n-1].Clinic == p.Clinic && merged[n-1].ID == p.ID {
+			m := &merged[n-1]
+			m.Total += p.Total
+			m.Remaining += p.Remaining
+			m.HeldDoses += p.HeldDoses
+			m.BookedDoses += p.BookedDoses
+			m.BookedBy = append(m.BookedBy, p.BookedBy...)
+			sort.Strings(m.BookedBy)
+			continue
+		}
+		merged = append(merged, p)
+	}
+	out.Pools = merged
 	return out
 }

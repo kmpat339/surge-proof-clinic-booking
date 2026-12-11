@@ -94,6 +94,21 @@ Measured honestly: on one 2-vCPU machine 3 groups are ~30% *slower* than 1
 gain needs a machine per leader, which is what E6 on AWS measures (spread
 workload, `GROUPS=1` vs `GROUPS=3`).
 
+**Escrow for dose pools** (`booking/escrow.go`, `escrow/`, Multi-Raft only):
+a pool whose ID starts with `escrow-` is split into one share per group, and
+each patient's hold goes to the group picked by hashing (clinic, pool,
+patient). Every group sells from its own share with no coordination, and a
+group can never sell more than its share, so the pool cannot be oversold. When
+a share runs dry, a rebalancer (on whichever node leads group 0) moves doses
+with three idempotent log commands: debit at the source (doses go "in
+transit"), credit at the target (once per transfer ID), settle at the source.
+A transfer interrupted by a crash is finished by the next pass. The trade-off:
+a patient can be told "sold out" by their group while another group still has
+doses, until the next rebalance (~20 ms locally). The pool still sells out
+completely, with no overselling, but it is not linearizable as one counter, so
+the chaos/linearizability checks do not use escrow pools. Pools without the
+prefix live in their clinic's group as before.
+
 **Client** (`client/`): finds the leader, follows redirects, retries unknown
 outcomes with the same idempotency key, full-jitter backoff. It uses the
 binary protocol (multiplexed TCP, request IDs, batched flushes) with every node
@@ -108,6 +123,7 @@ that advertises it in `/status`, HTTP otherwise.
 | `replica` | Raft node + state machine: batching, fast path, reads, admission |
 | `server` | the node's HTTP API, binary protocol, metrics, admin (fault) endpoints |
 | `client` | `slotstore.Store` over the network (used by the booking API) |
+| `escrow` | rebalancer moving dose-pool shares between Raft groups |
 | `wire` | request/response formats (JSON and binary) |
 | `cmd/raftnode` | the node binary |
 | `cmd/loadgen` | load generator for E6 (raft, dynamodb, postgres, api targets) |
@@ -203,12 +219,19 @@ CHAOS_SEEDS=20 go test ./raft/chaos/                       # longer soak
 PGSTORE_TEST_URL=postgres://... go test ./src/slotstore/pgstore/
 ```
 
+On a 2-core machine, `go test -race ./raft/...` runs the chaos package next
+to everything else and the linearizability checker can run out of its 2-minute
+budget: the verdict is then `Unknown` (could not decide), not a violation. Use
+`go test -race -p 1 ./raft/...` there.
+
 ## Limits and next steps
 
 - With one group, one leader handles every write. Rejections, retries and
   reads scale with the fast path and caches; successful writes go through one
   log. `GROUPS=3` spreads the writes of many clinics over three leaders, but a
-  single hot clinic still lives in one group.
+  single hot clinic still lives in one group (except its `escrow-` dose pools).
+- Escrow keeps one record per credited transfer forever (they are small and
+  rare; a real system would expire them like idempotency records).
 - A snapshot pauses applying for its encoding time (~0.1 s for 200k slots).
   Snapshots are infrequent (every 50,000 entries); copy-on-write state would
   remove the pause.

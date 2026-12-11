@@ -82,6 +82,11 @@ type FSM struct {
 	stats    Stats
 	notify   chan struct{} // closed and replaced after every Apply
 
+	// Escrow transfers (see escrow.go): debited here but not yet settled, and
+	// credits already applied (by transfer ID, so a retried credit is a no-op).
+	outgoing map[string]Transfer
+	credited map[string]bool
+
 	// ListOpen cache (see listCache below). clinicVer counts changes per
 	// clinic; a cached list is reused while its clinic's version is unchanged
 	// and no hold in it has expired since.
@@ -111,6 +116,8 @@ func NewFSM() *FSM {
 
 		clinicVer: map[string]uint64{},
 		lists:     map[string]listEntry{},
+		outgoing:  map[string]Transfer{},
+		credited:  map[string]bool{},
 	}
 }
 
@@ -170,6 +177,13 @@ func (f *FSM) apply(c Command) Result {
 		return f.release(c)
 	case CmdSetPolicy:
 		f.policy = c.Total
+		return Result{}
+	case CmdEscrowDebit:
+		return f.escrowDebit(c)
+	case CmdEscrowCredit:
+		return f.escrowCredit(c)
+	case CmdEscrowSettle:
+		delete(f.outgoing, c.IdemKey)
 		return Result{}
 	}
 	return Result{Code: CodeBadRequest}
@@ -556,6 +570,9 @@ type Dump struct {
 	ActiveHolds  int
 	IdemRecords  int
 	Stats        Stats
+	// EscrowInTransit: doses debited from this group's escrow shares and not
+	// yet settled (they are on their way to another group's share).
+	EscrowInTransit uint32 `json:",omitempty"`
 }
 
 // Export returns the full state in a stable order (identical on every node
@@ -564,6 +581,9 @@ func (f *FSM) Export() Dump {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	d := Dump{AppliedIndex: f.applied, Now: f.now, Policy: f.policy, ActiveHolds: len(f.active), IdemRecords: len(f.idem), Stats: f.stats}
+	for _, t := range f.outgoing {
+		d.EscrowInTransit += t.Doses
+	}
 	for _, s := range f.slots {
 		d.Slots = append(d.Slots, SlotDump{Clinic: s.ClinicID, ID: s.SlotID, Type: s.Type,
 			Status: string(s.Status), HeldBy: s.HeldBy, HoldUntil: s.HoldUntil})

@@ -204,7 +204,7 @@ func (c *Client) groupOf(ctx context.Context, clinic string) int {
 // Hold reserves a slot, or one dose if slotID names a dose pool.
 func (c *Client) Hold(ctx context.Context, clinicID, slotID, patientID, idempotencyKey string) (slotstore.Hold, error) {
 	var rc wire.Receipt
-	_, err := c.do(ctx, request{group: c.groupOf(ctx, clinicID), method: http.MethodPost, path: wire.PathHold,
+	_, err := c.do(ctx, request{group: wire.RouteGroup(clinicID, slotID, patientID, c.groupCount(ctx)), method: http.MethodPost, path: wire.PathHold,
 		body: wire.HoldRequest{ClinicID: clinicID, SlotID: slotID, PatientID: patientID, IdempotencyKey: idempotencyKey}, out: &rc,
 		bin:   &wire.BinRequest{Op: wire.BinHold, ClinicID: clinicID, SlotID: slotID, PatientID: patientID, IdempotencyKey: idempotencyKey},
 		binOK: func(r *wire.BinResponse) { rc = r.Receipt }})
@@ -217,7 +217,7 @@ func (c *Client) Hold(ctx context.Context, clinicID, slotID, patientID, idempote
 // Confirm turns a live hold into a booking (safe to retry).
 func (c *Client) Confirm(ctx context.Context, h slotstore.Hold) error {
 	r := receiptRequest(wire.PathConfirm, wire.BinConfirm, h)
-	r.group = c.groupOf(ctx, h.ClinicID)
+	r.group = wire.RouteGroup(h.ClinicID, h.SlotID, h.PatientID, c.groupCount(ctx))
 	_, err := c.do(ctx, r)
 	return err
 }
@@ -227,7 +227,7 @@ func (c *Client) Confirm(ctx context.Context, h slotstore.Hold) error {
 // patient no longer holds the slot), so it reports success.
 func (c *Client) Release(ctx context.Context, h slotstore.Hold) error {
 	r := receiptRequest(wire.PathRelease, wire.BinRelease, h)
-	r.group = c.groupOf(ctx, h.ClinicID)
+	r.group = wire.RouteGroup(h.ClinicID, h.SlotID, h.PatientID, c.groupCount(ctx))
 	ambiguous, err := c.do(ctx, r)
 	if ambiguous && errors.Is(err, slotstore.ErrHoldExpired) {
 		return nil
@@ -272,12 +272,33 @@ func (c *Client) Seed(ctx context.Context, req wire.SeedRequest) error {
 		}
 	}
 	for _, p := range req.Pools {
+		if n > 1 && booking.IsEscrow(p.PoolID) {
+			// Escrow: one share per group, the doses split as evenly as possible.
+			for g := 0; g < n; g++ {
+				share := p.Total / uint32(n)
+				if uint32(g) < p.Total%uint32(n) {
+					share++
+				}
+				if err := c.Escrow(ctx, wire.EscrowRequest{Op: "seed", Group: g, Clinic: p.ClinicID, Pool: p.PoolID,
+					Type: p.Type, Start: p.Start, Doses: share}); err != nil {
+					return err
+				}
+			}
+			continue
+		}
 		g := wire.GroupOf(p.ClinicID, n)
 		if _, err := c.do(ctx, request{group: g, method: http.MethodPost, path: wire.PathSeed, body: wire.SeedRequest{Pools: []wire.Pool{p}}}); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// Escrow sends one escrow step to its group's leader (seeding a share, or a
+// rebalancer's debit, credit or settle; see booking/escrow.go).
+func (c *Client) Escrow(ctx context.Context, req wire.EscrowRequest) error {
+	_, err := c.do(ctx, request{group: req.Group, method: http.MethodPost, path: wire.PathEscrow, body: req})
+	return err
 }
 
 // SetPolicy sets store-wide rules (replicated through the log of every group).

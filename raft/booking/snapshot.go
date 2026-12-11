@@ -23,7 +23,9 @@ import (
 // retried request must get its original answer even from a node that started
 // from a snapshot.
 
-const snapVersion = 1
+// Version 2 added the escrow transfer records; version 1 snapshots (no
+// escrow) are still read.
+const snapVersion = 2
 
 const (
 	itemSlot = 1
@@ -118,13 +120,38 @@ func (f *FSM) Snapshot() (index uint64, data []byte) {
 		w.str(rec.res.Hold.PatientID)
 		w.time(rec.res.Hold.ExpiresAt)
 	}
+
+	ids := make([]string, 0, len(f.outgoing))
+	for id := range f.outgoing {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	w.uvarint(uint64(len(ids)))
+	for _, id := range ids {
+		t := f.outgoing[id]
+		w.str(t.ID)
+		w.str(t.Clinic)
+		w.str(t.Pool)
+		w.u32(t.Doses)
+		w.uvarint(uint64(t.Target))
+	}
+	ids = ids[:0]
+	for id := range f.credited {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	w.uvarint(uint64(len(ids)))
+	for _, id := range ids {
+		w.str(id)
+	}
 	return f.applied, w.b
 }
 
 // Restore replaces the whole state with a snapshot taken at index.
 func (f *FSM) Restore(index uint64, data []byte) error {
 	r := reader{b: data}
-	if v := r.u8(); v != snapVersion {
+	v := r.u8()
+	if v != 1 && v != snapVersion {
 		return fmt.Errorf("booking: unknown snapshot version %d", v)
 	}
 	g := NewFSM()
@@ -193,6 +220,17 @@ func (f *FSM) Restore(index uint64, data []byte) error {
 		g.idem[k] = idemRecord{res: res}
 		g.idemQ = append(g.idemQ, idemExpiry{key: k, at: at})
 	}
+	if v >= 2 {
+		nOut := r.count()
+		for i := uint64(0); i < nOut && r.err == nil; i++ {
+			t := Transfer{ID: r.str(), Clinic: r.str(), Pool: r.str(), Doses: r.u32(), Target: int(r.uvarint())}
+			g.outgoing[t.ID] = t
+		}
+		nCred := r.count()
+		for i := uint64(0); i < nCred && r.err == nil; i++ {
+			g.credited[r.str()] = true
+		}
+	}
 	if r.err != nil {
 		return fmt.Errorf("booking: corrupt snapshot: %w", r.err)
 	}
@@ -207,6 +245,7 @@ func (f *FSM) Restore(index uint64, data []byte) error {
 	defer f.mu.Unlock()
 	f.slots, f.pools, f.byClinic, f.active = g.slots, g.pools, g.byClinic, g.active
 	f.idem, f.idemQ, f.now, f.policy, f.stats = g.idem, g.idemQ, g.now, g.policy, g.stats
+	f.outgoing, f.credited = g.outgoing, g.credited
 	f.applied = g.applied
 	// The cache's clinic versions restart with the new state; drop it all.
 	f.clinicVer = map[string]uint64{}

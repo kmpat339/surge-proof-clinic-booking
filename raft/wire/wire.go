@@ -23,6 +23,7 @@ const (
 	PathStatus  = "/status"
 	PathExport  = "/export"
 	PathHealth  = "/health"
+	PathEscrow  = "/v1/escrow" // POST: one escrow step; GET: escrow state
 	PathMetrics = "/metrics"
 
 	// Admin endpoints for fault injection (only with raftnode -admin).
@@ -103,6 +104,55 @@ type GroupStatus struct {
 	Commit     uint64 `json:"commit"`
 	Applied    uint64 `json:"applied"`
 	LeaseValid bool   `json:"lease_valid"`
+}
+
+// RouteGroup is the group a hold, confirm or release goes to. Normally the
+// clinic's group; for an escrowed dose pool (ID starting "escrow-", split
+// into one share per group) the patient's share, so each patient always
+// lands in the same group and the groups hand out doses in parallel.
+func RouteGroup(clinic, slot, patient string, groups int) int {
+	if groups <= 1 || !strings.HasPrefix(slot, "escrow-") {
+		return GroupOf(clinic, groups)
+	}
+	return GroupOf(clinic+"/"+slot+"/"+patient, groups)
+}
+
+// EscrowRequest is the body of POST /v1/escrow: one escrow step in one group
+// (Op: seed, debit, credit or settle). The rebalancer and Seed send these.
+type EscrowRequest struct {
+	Op       string    `json:"op"`
+	Group    int       `json:"group"`
+	Clinic   string    `json:"clinic_id"`
+	Pool     string    `json:"pool_id"`
+	Type     string    `json:"type,omitempty"`
+	Start    time.Time `json:"start,omitempty"`
+	Doses    uint32    `json:"doses,omitempty"`
+	Transfer string    `json:"transfer,omitempty"`
+	Target   int       `json:"target,omitempty"`
+}
+
+// EscrowShare and EscrowTransfer describe escrow state (GET /v1/escrow).
+type EscrowShare struct {
+	Clinic    string `json:"clinic_id"`
+	Pool      string `json:"pool_id"`
+	Total     uint32 `json:"total"`
+	Remaining uint32 `json:"remaining"`
+}
+
+type EscrowTransfer struct {
+	ID     string `json:"id"`
+	Clinic string `json:"clinic_id"`
+	Pool   string `json:"pool_id"`
+	Doses  uint32 `json:"doses"`
+	Target int    `json:"target"`
+}
+
+// EscrowGroup is one group's escrow state on the node that answered (its own
+// replica: possibly a little behind the group's leader).
+type EscrowGroup struct {
+	Group    int              `json:"group"`
+	Shares   []EscrowShare    `json:"shares"`
+	Outgoing []EscrowTransfer `json:"outgoing"`
 }
 
 // GroupOf is the Raft group that owns a clinic: every slot and dose pool of a

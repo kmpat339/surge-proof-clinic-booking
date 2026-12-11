@@ -27,6 +27,12 @@ const (
 	CmdConfirm                      // turn a live hold into a booking
 	CmdRelease                      // give a held slot or dose back early
 	CmdSetPolicy                    // change a store-wide rule (replicated, so every node applies it at the same point)
+	// Escrow (Multi-Raft dose pools split into one share per group). Each
+	// carries a transfer ID in IdemKey and the dose count in Total, and is
+	// idempotent, so the rebalancer may retry any of them.
+	CmdEscrowDebit  // take Total doses out of this group's share (Patient = target group); fails if not enough are free
+	CmdEscrowCredit // add Total doses to this group's share
+	CmdEscrowSettle // the transfer's credit is done: forget the outgoing record
 )
 
 // Policy bits for CmdSetPolicy (carried in Command.Total).

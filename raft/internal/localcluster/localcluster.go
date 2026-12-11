@@ -17,8 +17,10 @@ import (
 
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/booking"
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/core"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/escrow"
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/replica"
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/server"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/wire"
 )
 
 // Options tune the cluster. Zero values get test-speed defaults.
@@ -75,9 +77,12 @@ func (c *Cluster) SnapshotCounts() (taken, sent, installed uint64) {
 type node struct {
 	rep  *replica.Replica   // group 0
 	reps []*replica.Replica // every group
-	srv  *http.Server
-	api  *server.Server
-	ln   net.Listener
+	// escrow rebalancer (Multi-Raft only)
+	rb       *escrow.Rebalancer
+	rbCancel context.CancelFunc
+	srv      *http.Server
+	api      *server.Server
+	ln       net.Listener
 }
 
 // Start launches a 3-node cluster and registers cleanup with t.
@@ -99,12 +104,72 @@ func Start(t testing.TB, opts Options) *Cluster {
 		c.Addr[id] = ln.Addr().String()
 		c.startWith(id, ln)
 	}
+	for _, id := range c.IDs {
+		c.startRebalancer(id)
+	}
 	t.Cleanup(func() {
 		for _, id := range c.IDs {
 			c.Kill(id)
 		}
 	})
 	return c
+}
+
+// startRebalancer runs the escrow rebalancer on a node (Multi-Raft only); it
+// acts while the node leads group 0, like in raftnode.
+func (c *Cluster) startRebalancer(id string) {
+	if c.opts.Groups <= 1 {
+		return
+	}
+	c.mu.Lock()
+	n := c.nodes[id]
+	c.mu.Unlock()
+	if n == nil {
+		return
+	}
+	reps := n.reps
+	n.rb = &escrow.Rebalancer{Client: submitter{c}, Interval: 20 * time.Millisecond,
+		View:   func() []wire.EscrowGroup { return server.EscrowView(reps) },
+		Active: func() bool { return reps[0].Node().Status().Role == core.Leader }}
+	ctx, cancel := context.WithCancel(context.Background())
+	n.rbCancel = cancel
+	go n.rb.Run(ctx)
+}
+
+// submitter applies escrow steps on the in-process leader of their group
+// (raftnode uses the network client instead).
+type submitter struct{ c *Cluster }
+
+func (s submitter) Escrow(ctx context.Context, req wire.EscrowRequest) error {
+	cmd, err := server.EscrowCommand(req)
+	if err != nil {
+		return err
+	}
+	s.c.mu.Lock()
+	var leader *replica.Replica
+	for _, n := range s.c.nodes {
+		if n.reps[req.Group].Node().Status().Role == core.Leader {
+			leader = n.reps[req.Group]
+		}
+	}
+	s.c.mu.Unlock()
+	if leader == nil {
+		return fmt.Errorf("group %d has no leader", req.Group)
+	}
+	return leader.Escrow(ctx, cmd)
+}
+
+// EscrowMoved adds up the doses every rebalancer moved (running nodes).
+func (c *Cluster) EscrowMoved() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var total uint64
+	for _, n := range c.nodes {
+		if n.rb != nil {
+			total += n.rb.Moved()
+		}
+	}
+	return total
 }
 
 // Addrs returns every node's API address, in ID order.
@@ -183,6 +248,9 @@ func (c *Cluster) Kill(id string) {
 	if n == nil {
 		return
 	}
+	if n.rbCancel != nil {
+		n.rbCancel()
+	}
 	n.srv.Close()
 	n.api.CloseBinary()
 	for _, r := range n.reps {
@@ -212,6 +280,7 @@ func (c *Cluster) Restart(id string) {
 		c.t.Fatal(err)
 	}
 	c.startWith(id, ln)
+	c.startRebalancer(id)
 }
 
 // Replica returns a running node's replica (nil if killed).
