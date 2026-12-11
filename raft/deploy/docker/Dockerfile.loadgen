@@ -2,8 +2,10 @@
 #
 #   docker build -f raft/deploy/docker/Dockerfile.loadgen -t loadgen .
 FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+# Set by buildx from --platform. No defaults: a default here would override
+# the platform and build an amd64 binary into an arm64 image.
+ARG TARGETOS
+ARG TARGETARCH
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
