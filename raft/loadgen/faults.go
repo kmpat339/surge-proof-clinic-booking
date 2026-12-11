@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,7 +26,24 @@ const (
 	// TransferLeader is a planned leader change (a deploy or restart): the
 	// leader hands over without an election timeout.
 	TransferLeader = "transfer-leader"
+
+	// Gray failures and partial partitions (/admin/fault). An optional
+	// parameter follows a colon: slow-disk-leader:50ms@30s.
+	SlowDiskLeader    = "slow-disk-leader"    // every leader fsync +param (default 50ms)
+	SlowDiskFollower  = "slow-disk-follower"  // one follower's fsyncs +param
+	SlowLinkFollower  = "slow-link-follower"  // leader<->one follower: delay[/jitter] both ways (default 100ms/20ms)
+	LossyLinkFollower = "lossy-link-follower" // leader<->one follower: drop this share of messages both ways (default 0.2)
+	LossyLeader       = "lossy-leader"        // every link of the leader: drop this share (default 0.05)
+	OneWayFollower    = "oneway-follower"     // the leader stops hearing one follower; the follower still hears the leader
+	PartialLeader     = "partial-leader"      // leader<->one follower cut, both still reach the other follower (Cloudflare 2020)
+	CPULeader         = "cpu-leader"          // param goroutines spin on the leader (default 4)
+	ClockLeader       = "clock-leader"        // the leader's wall clock jumps by param (default 5s)
+	IsolateFollower   = "isolate-follower"    // one follower cut from everyone (it falls behind; heal to watch it catch up)
 )
+
+// faultKinds lists every kind ParseFault accepts.
+var faultKinds = []string{KillLeader, KillFollower, IsolateLeader, Heal, TransferLeader, SlowDiskLeader, SlowDiskFollower,
+	SlowLinkFollower, LossyLinkFollower, LossyLeader, OneWayFollower, PartialLeader, CPULeader, ClockLeader, IsolateFollower}
 
 // Fault is one scheduled fault: Kind at At after the run starts.
 type Fault struct {
@@ -33,7 +51,7 @@ type Fault struct {
 	Kind string
 }
 
-// ParseFault parses "kill-leader@30s".
+// ParseFault parses "kill-leader@30s" or "slow-disk-leader:50ms@30s".
 func ParseFault(s string) (Fault, error) {
 	kind, at, ok := strings.Cut(strings.TrimSpace(s), "@")
 	if !ok {
@@ -43,12 +61,74 @@ func ParseFault(s string) (Fault, error) {
 	if err != nil {
 		return Fault{}, fmt.Errorf("fault %q: %v", s, err)
 	}
-	switch kind {
-	case KillLeader, KillFollower, IsolateLeader, Heal, TransferLeader:
-	default:
-		return Fault{}, fmt.Errorf("fault %q: unknown kind (want %s, %s, %s, %s or %s)", s, KillLeader, KillFollower, IsolateLeader, Heal, TransferLeader)
+	base, param, _ := strings.Cut(kind, ":")
+	known := false
+	for _, k := range faultKinds {
+		known = known || k == base
+	}
+	if !known {
+		return Fault{}, fmt.Errorf("fault %q: unknown kind (want one of %s)", s, strings.Join(faultKinds, ", "))
+	}
+	if _, err := faultParams(base, param); err != nil {
+		return Fault{}, fmt.Errorf("fault %q: %v", s, err)
 	}
 	return Fault{At: d, Kind: kind}, nil
+}
+
+// faultParam is a gray failure's parameter, with its default filled in.
+type faultParam struct {
+	dur, jitter time.Duration
+	share       float64
+	n           int
+}
+
+func faultParams(base, p string) (faultParam, error) {
+	var fp faultParam
+	var err error
+	dur := func(def time.Duration) (time.Duration, error) {
+		if p == "" {
+			return def, nil
+		}
+		return time.ParseDuration(p)
+	}
+	switch base {
+	case SlowDiskLeader, SlowDiskFollower:
+		fp.dur, err = dur(50 * time.Millisecond)
+	case ClockLeader:
+		fp.dur, err = dur(5 * time.Second)
+	case SlowLinkFollower:
+		fp.dur, fp.jitter = 100*time.Millisecond, 20*time.Millisecond
+		if p != "" {
+			d, j, hasJ := strings.Cut(p, "/")
+			if fp.dur, err = time.ParseDuration(d); err == nil {
+				fp.jitter = 0
+				if hasJ {
+					fp.jitter, err = time.ParseDuration(j)
+				}
+			}
+		}
+	case LossyLinkFollower, LossyLeader:
+		fp.share = 0.2
+		if base == LossyLeader {
+			fp.share = 0.05
+		}
+		if p != "" {
+			fp.share, err = strconv.ParseFloat(p, 64)
+			if err == nil && (fp.share < 0 || fp.share > 1) {
+				err = fmt.Errorf("loss %v: want 0..1", fp.share)
+			}
+		}
+	case CPULeader:
+		fp.n = 4
+		if p != "" {
+			fp.n, err = strconv.Atoi(p)
+		}
+	default:
+		if p != "" {
+			err = fmt.Errorf("%s takes no parameter", base)
+		}
+	}
+	return fp, err
 }
 
 // FaultEvent is what happened when a fault was injected.
@@ -169,7 +249,87 @@ func (in *RaftInjector) Inject(ctx context.Context, kind string) FaultEvent {
 		return nil
 	}
 	var err error
-	switch kind {
+	base, param, _ := strings.Cut(kind, ":")
+	fp, _ := faultParams(base, param) // checked by ParseFault
+	needLeader := func() bool {
+		if leader == nil {
+			err = fmt.Errorf("no leader for %s", kind)
+			return false
+		}
+		ev.Node = leader.st.ID
+		return true
+	}
+	needFollower := func() bool {
+		if len(followers) == 0 {
+			err = fmt.Errorf("no reachable follower for %s", kind)
+			return false
+		}
+		return true
+	}
+	fault := func(addr string, req wire.FaultRequest) {
+		if e := post(addr, wire.PathAdminFault, req); e != nil && err == nil {
+			err = e
+		}
+	}
+	link := func(a, b nodeStatus, f wire.LinkFault) { // the a<->b link, both ways
+		fault(a.addr, wire.FaultRequest{Links: map[string]wire.LinkFault{b.st.ID: f}})
+		fault(b.addr, wire.FaultRequest{Links: map[string]wire.LinkFault{a.st.ID: f}})
+	}
+	switch base {
+	case SlowDiskLeader:
+		if needLeader() {
+			fault(leader.addr, wire.FaultRequest{FsyncDelay: fp.dur.String()})
+		}
+	case SlowDiskFollower:
+		if needFollower() {
+			ev.Node = followers[0].st.ID
+			fault(followers[0].addr, wire.FaultRequest{FsyncDelay: fp.dur.String()})
+		}
+	case CPULeader:
+		if needLeader() {
+			fault(leader.addr, wire.FaultRequest{CPUBurn: fp.n})
+		}
+	case ClockLeader:
+		if needLeader() {
+			fault(leader.addr, wire.FaultRequest{ClockOffset: fp.dur.String()})
+		}
+	case SlowLinkFollower, LossyLinkFollower, PartialLeader:
+		if needLeader() && needFollower() {
+			ev.Node = leader.st.ID + "<->" + followers[0].st.ID
+			f := wire.LinkFault{DropOut: true, DropIn: true}
+			switch base {
+			case SlowLinkFollower:
+				f = wire.LinkFault{Delay: fp.dur.String(), Jitter: fp.jitter.String()}
+			case LossyLinkFollower:
+				f = wire.LinkFault{Loss: fp.share}
+			}
+			link(*leader, followers[0], f)
+		}
+	case LossyLeader:
+		if needLeader() {
+			links := map[string]wire.LinkFault{}
+			for _, f := range followers {
+				links[f.st.ID] = wire.LinkFault{Loss: fp.share}
+				fault(f.addr, wire.FaultRequest{Links: map[string]wire.LinkFault{leader.st.ID: {Loss: fp.share}}})
+			}
+			fault(leader.addr, wire.FaultRequest{Links: links})
+		}
+	case OneWayFollower:
+		if needLeader() && needFollower() {
+			ev.Node = followers[0].st.ID + "->" + leader.st.ID
+			fault(leader.addr, wire.FaultRequest{Links: map[string]wire.LinkFault{followers[0].st.ID: {DropIn: true}}})
+		}
+	case IsolateFollower:
+		if needFollower() {
+			ev.Node = followers[0].st.ID
+			var peers []string
+			for _, s := range sts {
+				if s.st.ID != followers[0].st.ID {
+					peers = append(peers, s.st.ID)
+				}
+			}
+			err = post(followers[0].addr, wire.PathAdminIsolate, wire.IsolateRequest{Peers: peers})
+		}
 	case KillLeader, IsolateLeader:
 		if leader == nil {
 			err = fmt.Errorf("no leader to %s", kind)

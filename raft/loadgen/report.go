@@ -78,6 +78,9 @@ type Report struct {
 	TimeSeries []Second `json:",omitempty"`
 	// Costs prices each stage (when a cost model was given).
 	Costs []StageCost `json:",omitempty"`
+	// Extra holds target-specific counters for the whole run (e.g. the
+	// DynamoDB precheck's reads and skipped writes).
+	Extra map[string]float64 `json:",omitempty"`
 }
 
 // PrintFaults writes one line per fault with its recovery numbers.

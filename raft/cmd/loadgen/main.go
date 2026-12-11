@@ -42,8 +42,14 @@ import (
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "failover" {
+		return failoverCmd(args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "catchup" {
+		return catchupCmd(args[1:], stdout, stderr)
+	}
 	if len(args) == 0 || (args[0] != "seed" && args[0] != "run") {
-		fmt.Fprintln(stderr, "usage: loadgen seed|run [flags]   (loadgen run -h for flags)")
+		fmt.Fprintln(stderr, "usage: loadgen seed|run|failover|catchup [flags]   (loadgen run -h for flags)")
 		return 2
 	}
 	cmd := args[0]
@@ -57,6 +63,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		endpoint  = fs.String("dynamo-endpoint", os.Getenv("DYNAMODB_ENDPOINT"), "dynamodb: endpoint (DynamoDB Local); empty = AWS")
 		pgURL     = fs.String("pg-url", os.Getenv("DATABASE_URL"), "postgres: connection URL, e.g. postgres://user:pw@host:5432/db?sslmode=require [DATABASE_URL]")
 		pgConns   = fs.Int("pg-conns", 64, "postgres: connection pool size")
+		precheck  = fs.Bool("dynamo-precheck", false, "dynamodb: read each slot before the conditional hold write and skip the write if it is clearly taken (a fairer baseline for rejection-heavy loads)")
 		workload  = fs.String("workload", loadgen.Spread, "spread | concentrated | hotslot | demo (the API's demo slots)")
 		runID     = fs.String("run-id", "lg"+time.Now().Format("0102-150405"), "prefix for this run's clinic IDs")
 		clinics   = fs.Int("clinics", 0, "override the workload's number of clinics")
@@ -86,7 +93,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		window    = fs.Float64("window-hours", 0, "cost: also price a vaccine-release window of this many hours")
 		faults    faultList
 	)
-	fs.Var(&faults, "fault", "inject a fault during the run: kill-leader@30s, kill-follower@30s, isolate-leader@30s, heal@45s (repeatable; needs -nodes and raftnode -admin)")
+	fs.Var(&faults, "fault", "inject a fault during the run (repeatable; needs -nodes and raftnode -admin): kill-leader@30s, kill-follower@30s, "+
+		"isolate-leader@30s, transfer-leader@30s, heal@45s (clears every fault), and gray failures with an optional :param - "+
+		"slow-disk-leader:50ms, slow-disk-follower:50ms, slow-link-follower:100ms/20ms, lossy-link-follower:0.2, lossy-leader:0.05, "+
+		"oneway-follower, partial-leader, cpu-leader:4, clock-leader:5s, isolate-follower")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
@@ -129,7 +139,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		if *table == "" {
 			return fail("-target dynamodb needs -table")
 		}
-		tgt, err = newDynamoTarget(ctx, *table, *endpoint)
+		tgt, err = newDynamoTarget(ctx, *table, *endpoint, *precheck)
 		if err != nil {
 			return fail("%v", err)
 		}
@@ -248,6 +258,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if rt, ok := tgt.(*loadgen.RaftTarget); ok {
 		st := rt.Stats()
 		fmt.Fprintf(stdout, "raft client: %d calls, %d attempts (%d binary), %d redirects, %d retries\n", st.Calls, st.Attempts, st.BinAttempts, st.Redirects, st.Retries)
+	}
+	if x, ok := tgt.(interface{ Extra() map[string]float64 }); ok {
+		rep.Extra = x.Extra()
 	}
 	if *csvPath != "" {
 		if err := writeFile(*csvPath, rep.WriteCSV); err != nil {

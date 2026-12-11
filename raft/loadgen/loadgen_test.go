@@ -395,3 +395,22 @@ func TestPrice(t *testing.T) {
 }
 
 func near(a, b float64) bool { return a-b < 1e-9 && b-a < 1e-9 }
+
+func TestParseGrayFaults(t *testing.T) {
+	for _, s := range []string{"slow-disk-leader@1s", "slow-disk-leader:20ms@1s", "slow-link-follower:100ms/20ms@2s",
+		"slow-link-follower:50ms@2s", "lossy-link-follower:0.3@1s", "lossy-leader@1s", "oneway-follower@1s",
+		"partial-leader@1s", "cpu-leader:2@1s", "clock-leader:-5s@1s", "isolate-follower@1s", "heal@3s"} {
+		if _, err := ParseFault(s); err != nil {
+			t.Errorf("%s: %v", s, err)
+		}
+	}
+	for _, s := range []string{"slow-disk-leader:fast@1s", "lossy-leader:1.5@1s", "oneway-follower:x@1s", "cpu-leader:many@1s", "nope@1s"} {
+		if _, err := ParseFault(s); err == nil {
+			t.Errorf("%s: accepted", s)
+		}
+	}
+	fp, _ := faultParams(SlowLinkFollower, "")
+	if fp.dur != 100*time.Millisecond || fp.jitter != 20*time.Millisecond {
+		t.Fatalf("defaults: %+v", fp)
+	}
+}
