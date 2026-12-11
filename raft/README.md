@@ -131,7 +131,7 @@ that advertises it in `/status`, HTTP otherwise.
 | `loadgen`, `check`, `history`, `linearize`, `chaos` | E6 tooling and correctness tests |
 | `deploy/docker` | images and a compose file for the whole stack |
 | `deploy/terraform` | E6 on AWS |
-| `scripts/e6`, `scripts/local` | experiment and local-cluster scripts |
+| `scripts/e6`, `scripts/exp`, `scripts/local` | experiment and local-cluster scripts |
 
 The PostgreSQL baseline store is `src/slotstore/pgstore`.
 
@@ -189,6 +189,14 @@ raft/scripts/e6/ablate.sh --reset
 
 Client-side ablations are loadgen flags: `-protocol http`, `-one-hold-per-patient`.
 
+### More experiments (E7-E15)
+
+`scripts/exp` runs the follow-up experiments with no manual steps between
+runs. They cover the demand:supply sweep against DynamoDB and Aurora/RDS, a
+cold surge, gray failures, failover CDFs, catch-up, batching, snapshot pauses,
+Multi-Raft and a cost model, plus the local escrow and clock-skew experiments.
+See [scripts/exp/README.md](scripts/exp/README.md).
+
 ## Node settings
 
 Every flag has an environment variable (shown in `raftnode -h`).
@@ -208,7 +216,8 @@ Every flag has an environment variable (shown in `raftnode -h`).
 | `WAL_SEGMENT_MB`, `WAL_PREALLOC` | 64, true | WAL segments |
 | `FSYNC` | true | never turn off in a real run |
 | `PREVOTE`, `CHECK_QUORUM` | true | for ablations only |
-| `ADMIN_ENDPOINTS` | false | `/admin/crash`, `/isolate`, `/heal`, `/transfer` for E6 faults |
+| `ADMIN_ENDPOINTS` | false | `/admin/crash`, `/isolate`, `/heal`, `/transfer`, `/fault` (gray failures) for experiments |
+| `ESCROW_INTERVAL` | 50ms | Multi-Raft: how often the escrow rebalancer runs |
 
 ## Tests
 

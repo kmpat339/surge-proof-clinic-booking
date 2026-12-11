@@ -1,7 +1,7 @@
 #!/bin/bash
 # Boot script for a load generator (Amazon Linux 2023). Rendered by Terraform.
 set -euxo pipefail
-dnf install -y docker
+dnf install -y docker python3 jq
 systemctl enable --now docker
 mkdir -p /results
 aws ecr get-login-password --region ${region} | docker login --username AWS --password-stdin ${registry}
@@ -24,4 +24,5 @@ export TABLE_NAME=${dynamodb_table}
 export RESULTS_BUCKET=${results_bucket}
 export AWS_REGION=${region}
 export LOADGEN_IMAGE=${loadgen_image}
+export STACK_NAME=${stack_name}
 ENV

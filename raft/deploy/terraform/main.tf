@@ -81,6 +81,9 @@ resource "aws_iam_role_policy" "node" {
     Statement = [
       { Effect = "Allow", Action = ["dynamodb:*"], Resource = "arn:aws:dynamodb:${var.region}:${data.aws_caller_identity.me.account_id}:table/${var.name}-*" },
       { Effect = "Allow", Action = ["s3:PutObject", "s3:GetObject", "s3:ListBucket"], Resource = [aws_s3_bucket.results.arn, "${aws_s3_bucket.results.arn}/*"] },
+      # raft/scripts/exp/run-exp.sh on a load generator restarts the Raft nodes
+      # with experiment settings over SSM, and creates fresh DynamoDB tables.
+      { Effect = "Allow", Action = ["ssm:SendCommand", "ssm:GetCommandInvocation", "ssm:ListCommandInvocations", "ec2:DescribeInstances"], Resource = "*" },
     ]
   })
 }

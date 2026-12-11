@@ -46,6 +46,7 @@ resource "aws_instance" "lg" {
     raft_nodes     = var.raft_nodes
     results_bucket = var.results_bucket
     dynamodb_table = var.dynamodb_table
+    stack_name     = var.name
   })
   user_data_replace_on_change = true
 

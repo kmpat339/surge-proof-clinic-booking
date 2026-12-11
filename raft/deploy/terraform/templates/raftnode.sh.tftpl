@@ -52,6 +52,15 @@ exec docker run -d --name raftnode --network host --restart on-failure \
   "$(cat /etc/raftnode.image)"
 START
 chmod +x /usr/local/bin/start-raftnode
+# stop-raftnode [--wipe]: stop the node; --wipe also deletes its log and
+# snapshots. Experiments wipe all three nodes (then start them) so every run
+# begins with a small state machine (raft/scripts/exp/run-exp.sh).
+cat > /usr/local/bin/stop-raftnode <<'STOP'
+#!/bin/bash
+docker rm -f raftnode >/dev/null 2>&1 || true
+if [ "$1" = "--wipe" ]; then rm -rf /data/* ; fi
+STOP
+chmod +x /usr/local/bin/stop-raftnode
 echo "${raft_image}" > /etc/raftnode.image
 start-raftnode
 %{ if api_on_node ~}
