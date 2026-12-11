@@ -118,6 +118,7 @@ func TestClientLostReplyGetsSameReceipt(t *testing.T) {
 	}})
 	leader := lc.Leader(3 * time.Second)
 	cl := newClient(t, lc.Addrs())
+	cl.cfg.Protocol = ProtocolHTTP // this test drops an HTTP reply (binary_test.go has the binary version)
 	ctx := context.Background()
 	if err := cl.Seed(ctx, wire.SeedRequest{Slots: []wire.Slot{{ClinicID: "c1", SlotID: "s", Type: "covid"}}}); err != nil {
 		t.Fatal(err)

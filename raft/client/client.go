@@ -52,12 +52,23 @@ type Config struct {
 	BackoffBase, BackoffMax time.Duration
 	// HTTPClient overrides the HTTP client (default: keep-alive, many idle conns).
 	HTTPClient *http.Client
+	// Protocol for holds, confirms, releases and lists: ProtocolAuto (the
+	// default) uses the binary protocol with every node that offers it and
+	// HTTP otherwise; ProtocolHTTP always uses HTTP/JSON.
+	Protocol string
 }
+
+// Protocols for Config.Protocol.
+const (
+	ProtocolAuto = ""
+	ProtocolHTTP = "http"
+)
 
 // Stats counts what the client did; useful for E6 (how much retrying a
 // failure caused).
 type Stats struct {
 	Calls, Attempts, Redirects, Retries uint64
+	BinAttempts                         uint64 // attempts that used the binary protocol
 }
 
 // Client talks to a Raft slot-store cluster. Safe for concurrent use.
@@ -71,6 +82,13 @@ type Client struct {
 	next   int    // round-robin position when the leader is unknown
 
 	calls, attempts, redirects, retries atomic.Uint64
+
+	// binary protocol (binary.go)
+	binMu       sync.Mutex
+	binAddrs    map[string]string   // API base URL -> binary address ("" = none)
+	binPools    map[string]*binPool // API base URL -> connections
+	binID       atomic.Uint64
+	binAttempts atomic.Uint64
 }
 
 // New creates a client.
@@ -90,7 +108,7 @@ func New(cfg Config) (*Client, error) {
 	if cfg.BackoffMax == 0 {
 		cfg.BackoffMax = 500 * time.Millisecond
 	}
-	c := &Client{cfg: cfg, hc: cfg.HTTPClient}
+	c := &Client{cfg: cfg, hc: cfg.HTTPClient, binAddrs: map[string]string{}, binPools: map[string]*binPool{}}
 	for _, n := range cfg.Nodes {
 		c.nodes = append(c.nodes, baseURL(n))
 	}
@@ -129,7 +147,8 @@ func baseURL(addr string) string {
 
 // Stats returns the client's counters.
 func (c *Client) Stats() Stats {
-	return Stats{Calls: c.calls.Load(), Attempts: c.attempts.Load(), Redirects: c.redirects.Load(), Retries: c.retries.Load()}
+	return Stats{Calls: c.calls.Load(), Attempts: c.attempts.Load(), Redirects: c.redirects.Load(),
+		Retries: c.retries.Load(), BinAttempts: c.binAttempts.Load()}
 }
 
 // Leader returns the base URL of the last known leader ("" if unknown).
@@ -144,8 +163,10 @@ func (c *Client) Leader() string {
 // Hold reserves a slot, or one dose if slotID names a dose pool.
 func (c *Client) Hold(ctx context.Context, clinicID, slotID, patientID, idempotencyKey string) (slotstore.Hold, error) {
 	var rc wire.Receipt
-	_, err := c.do(ctx, http.MethodPost, wire.PathHold, wire.HoldRequest{ClinicID: clinicID, SlotID: slotID,
-		PatientID: patientID, IdempotencyKey: idempotencyKey}, &rc)
+	_, err := c.do(ctx, request{method: http.MethodPost, path: wire.PathHold,
+		body: wire.HoldRequest{ClinicID: clinicID, SlotID: slotID, PatientID: patientID, IdempotencyKey: idempotencyKey}, out: &rc,
+		bin:   &wire.BinRequest{Op: wire.BinHold, ClinicID: clinicID, SlotID: slotID, PatientID: patientID, IdempotencyKey: idempotencyKey},
+		binOK: func(r *wire.BinResponse) { rc = r.Receipt }})
 	if err != nil {
 		return slotstore.Hold{}, err
 	}
@@ -154,7 +175,7 @@ func (c *Client) Hold(ctx context.Context, clinicID, slotID, patientID, idempote
 
 // Confirm turns a live hold into a booking (safe to retry).
 func (c *Client) Confirm(ctx context.Context, h slotstore.Hold) error {
-	_, err := c.do(ctx, http.MethodPost, wire.PathConfirm, receipt(h), nil)
+	_, err := c.do(ctx, receiptRequest(wire.PathConfirm, wire.BinConfirm, h))
 	return err
 }
 
@@ -162,7 +183,7 @@ func (c *Client) Confirm(ctx context.Context, h slotstore.Hold) error {
 // unknown and the retry finds the hold gone, the release did its job (the
 // patient no longer holds the slot), so it reports success.
 func (c *Client) Release(ctx context.Context, h slotstore.Hold) error {
-	ambiguous, err := c.do(ctx, http.MethodPost, wire.PathRelease, receipt(h), nil)
+	ambiguous, err := c.do(ctx, receiptRequest(wire.PathRelease, wire.BinRelease, h))
 	if ambiguous && errors.Is(err, slotstore.ErrHoldExpired) {
 		return nil
 	}
@@ -173,7 +194,9 @@ func (c *Client) Release(ctx context.Context, h slotstore.Hold) error {
 func (c *Client) ListOpen(ctx context.Context, clinicID, apptType string) ([]slotstore.Slot, error) {
 	var out []wire.Slot
 	q := url.Values{"clinic": {clinicID}, "type": {apptType}}
-	if _, err := c.do(ctx, http.MethodGet, wire.PathSlots+"?"+q.Encode(), nil, &out); err != nil {
+	if _, err := c.do(ctx, request{method: http.MethodGet, path: wire.PathSlots + "?" + q.Encode(), out: &out,
+		bin:   &wire.BinRequest{Op: wire.BinList, ClinicID: clinicID, Type: apptType},
+		binOK: func(r *wire.BinResponse) { out = r.Slots }}); err != nil {
 		return nil, err
 	}
 	slots := make([]slotstore.Slot, len(out))
@@ -190,12 +213,12 @@ func (c *Client) Seed(ctx context.Context, req wire.SeedRequest) error {
 	const chunk = 2000
 	for i := 0; i < len(req.Slots); i += chunk {
 		part := wire.SeedRequest{Slots: req.Slots[i:min(i+chunk, len(req.Slots))]}
-		if _, err := c.do(ctx, http.MethodPost, wire.PathSeed, part, nil); err != nil {
+		if _, err := c.do(ctx, request{method: http.MethodPost, path: wire.PathSeed, body: part}); err != nil {
 			return err
 		}
 	}
 	if len(req.Pools) > 0 {
-		if _, err := c.do(ctx, http.MethodPost, wire.PathSeed, wire.SeedRequest{Pools: req.Pools}, nil); err != nil {
+		if _, err := c.do(ctx, request{method: http.MethodPost, path: wire.PathSeed, body: wire.SeedRequest{Pools: req.Pools}}); err != nil {
 			return err
 		}
 	}
@@ -204,7 +227,7 @@ func (c *Client) Seed(ctx context.Context, req wire.SeedRequest) error {
 
 // SetPolicy sets store-wide rules (replicated through the log).
 func (c *Client) SetPolicy(ctx context.Context, oneHoldPerPatient bool) error {
-	_, err := c.do(ctx, http.MethodPost, wire.PathPolicy, wire.PolicyRequest{OneHoldPerPatient: oneHoldPerPatient}, nil)
+	_, err := c.do(ctx, request{method: http.MethodPost, path: wire.PathPolicy, body: wire.PolicyRequest{OneHoldPerPatient: oneHoldPerPatient}})
 	return err
 }
 
@@ -244,10 +267,25 @@ func receipt(h slotstore.Hold) wire.Receipt {
 	return wire.Receipt{ClinicID: h.ClinicID, SlotID: h.SlotID, PatientID: h.PatientID, ExpiresAt: h.ExpiresAt}
 }
 
+func receiptRequest(path string, op uint8, h slotstore.Hold) request {
+	return request{method: http.MethodPost, path: path, body: receipt(h),
+		bin: &wire.BinRequest{Op: op, ClinicID: h.ClinicID, SlotID: h.SlotID, PatientID: h.PatientID, ExpiresAt: h.ExpiresAt}}
+}
+
+// request is one call: its HTTP form, and (for the hot operations) its
+// binary form with a function that takes the binary answer.
+type request struct {
+	method, path string
+	body, out    any
+	bin          *wire.BinRequest
+	binOK        func(*wire.BinResponse)
+}
+
 // do sends one request, following leader redirects and retrying unknown
 // outcomes until it gets a definite answer, ctx ends, or MaxRetryTime passes.
 // ambiguous reports whether some earlier attempt's outcome was unknown.
-func (c *Client) do(ctx context.Context, method, path string, body, out any) (ambiguous bool, err error) {
+func (c *Client) do(ctx context.Context, r request) (ambiguous bool, err error) {
+	method, path, body, out := r.method, r.path, r.body, r.out
 	c.calls.Add(1)
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
@@ -267,7 +305,19 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) (am
 			c.retries.Add(1)
 		}
 		target := c.pickTarget()
-		status, eb, aerr := c.attempt(ctx, method, target+path, payload, out)
+		var status int
+		var eb wire.ErrorBody
+		var aerr error
+		if addr := ""; r.bin != nil {
+			if addr = c.binAddrFor(ctx, target); addr != "" {
+				status, eb, aerr = c.attemptBin(ctx, target, addr, r.bin, r.binOK)
+			}
+			if addr == "" {
+				status, eb, aerr = c.attempt(ctx, method, target+path, payload, out)
+			}
+		} else {
+			status, eb, aerr = c.attempt(ctx, method, target+path, payload, out)
+		}
 		switch {
 		case aerr == nil && status < 300:
 			c.setLeader(target)

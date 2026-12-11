@@ -19,6 +19,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -48,6 +49,8 @@ func run(log *slog.Logger) error {
 		apiPeers   = flag.String("api-peers", env("API_PEERS", ""), "id=host:port for every node's client API, comma-separated [API_PEERS]")
 		raftListen = flag.String("raft-listen", env("RAFT_LISTEN", ":7100"), "address for Raft traffic [RAFT_LISTEN]")
 		apiListen  = flag.String("api-listen", env("API_LISTEN", ":7000"), "address for the client API [API_LISTEN]")
+		binListen  = flag.String("bin-listen", env("BIN_LISTEN", ""), "address for the binary client protocol (default: API port + 200, e.g. :7200); \"off\" = none [BIN_LISTEN]")
+		binAdv     = flag.String("bin-advertise", env("BIN_ADVERTISE", ""), "binary address clients should dial (default: this node's API host + the bin-listen port) [BIN_ADVERTISE]")
 		dataDir    = flag.String("data", env("DATA_DIR", "./raft-data"), "directory for the write-ahead log [DATA_DIR]")
 		fsync      = flag.Bool("fsync", envBool("FSYNC", true), "fsync the WAL; never turn off in a real run [FSYNC]")
 		heartbeat  = flag.Duration("heartbeat", envDur("HEARTBEAT", 50*time.Millisecond), "leader heartbeat interval [HEARTBEAT]")
@@ -117,6 +120,18 @@ func run(log *slog.Logger) error {
 		srv.Admin = &nodeAdmin{tr: tr, node: node, log: log}
 		log.Warn("admin fault-injection endpoints are ON (experiments only)")
 	}
+	if *binListen == "" {
+		*binListen = defaultBinListen(*apiListen)
+	}
+	if *binListen != "off" {
+		bln, err := net.Listen("tcp", *binListen)
+		if err != nil {
+			return fmt.Errorf("binary listener: %w", err)
+		}
+		defer bln.Close()
+		srv.BinAddr = advertise(*binAdv, bln.Addr().String(), ap[*id])
+		go srv.ServeBinary(bln)
+	}
 	httpSrv := &http.Server{Addr: *apiListen, Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second}
 	httpErr := make(chan error, 1)
 	go func() { httpErr <- httpSrv.ListenAndServe() }()
@@ -156,6 +171,40 @@ func run(log *slog.Logger) error {
 		stopErr = err
 	}
 	return stopErr
+}
+
+// defaultBinListen is the API listen address with the port raised by 200
+// (":7000" -> ":7200", "127.0.0.1:7001" -> "127.0.0.1:7201"), so several
+// nodes on one machine get distinct ports without extra flags.
+func defaultBinListen(apiListen string) string {
+	host, port, err := net.SplitHostPort(apiListen)
+	if err != nil {
+		return "off"
+	}
+	p, err := strconv.Atoi(port)
+	if err != nil || p == 0 {
+		return "off"
+	}
+	return net.JoinHostPort(host, strconv.Itoa(p+200))
+}
+
+// advertise picks the binary address to publish: the explicit one if given;
+// otherwise the listener's port on this node's API host (from -api-peers), so
+// ":7200" becomes "10.0.1.10:7200".
+func advertise(explicit, listen, apiAddr string) string {
+	if explicit != "" {
+		return explicit
+	}
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return listen
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		if h, _, err := net.SplitHostPort(apiAddr); err == nil && h != "" {
+			host = h
+		}
+	}
+	return net.JoinHostPort(host, port)
 }
 
 // nodeAdmin implements fault injection for experiments.

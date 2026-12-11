@@ -125,7 +125,9 @@ type Status struct {
 	SnapshotsTaken     uint64 `json:"snapshots_taken"`
 	TransferringTo     string `json:"transferring_to,omitempty"`
 	LeaderTransfers    uint64 `json:"leader_transfers"`
-	StateMachineErr    string `json:"state_machine_error,omitempty"`
+	// BinAddr is where this node serves the binary protocol ("" = off).
+	BinAddr         string `json:"bin_addr,omitempty"`
+	StateMachineErr string `json:"state_machine_error,omitempty"`
 }
 
 // Error codes in ErrorBody.Error.

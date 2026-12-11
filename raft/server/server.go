@@ -7,7 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/booking"
@@ -31,9 +33,16 @@ type Server struct {
 	Core *CoreMetrics
 	// Admin, if set, enables the fault-injection endpoints (experiments only).
 	Admin Admin
+	// BinAddr, if set, is the address of this node's binary-protocol listener
+	// as clients should dial it (shown in /status so clients can find it).
+	BinAddr string
 
 	httpReqs *metrics.CounterVec
 	httpLat  *metrics.HistogramVec
+
+	binMu    sync.Mutex
+	binLn    net.Listener
+	binConns map[net.Conn]struct{}
 }
 
 // Admin injects faults into this node for experiments R1-R3.
@@ -235,6 +244,7 @@ func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
 		InflightWaits: bs.Waits, LeaseReads: bs.LeaseReads, ReadIndexReads: bs.ReadIndexReads,
 		SnapshotIndex: st.SnapshotIndex, SnapshotsSent: st.SnapshotsSent, SnapshotsInstalled: st.SnapshotsInstalled,
 		SnapshotsTaken: bs.Snapshots, TransferringTo: st.TransferringTo, LeaderTransfers: st.LeaderTransfers,
+		BinAddr: s.BinAddr,
 	}
 	if s.Drops != nil {
 		out.TransportDrops = s.Drops()
@@ -262,6 +272,13 @@ func errBad(msg string) error { return badRequest{msg} }
 
 // fail maps any error to a wire error code and HTTP status.
 func (s *Server) fail(w http.ResponseWriter, err error) {
+	body := s.errorBody(err)
+	writeJSON(w, wire.HTTPStatus(body.Error), body)
+}
+
+// errorBody maps an error to the API's error code (shared by HTTP and the
+// binary protocol).
+func (s *Server) errorBody(err error) wire.ErrorBody {
 	body := wire.ErrorBody{Error: wire.CodeInternal, Message: err.Error()}
 	var nl *core.NotLeaderError
 	var bad badRequest
@@ -284,7 +301,7 @@ func (s *Server) fail(w http.ResponseWriter, err error) {
 	if body.Error != wire.CodeInternal {
 		body.Message = "" // the code says it all
 	}
-	writeJSON(w, wire.HTTPStatus(body.Error), body)
+	return body
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {

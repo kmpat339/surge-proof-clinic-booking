@@ -59,6 +59,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		runID     = fs.String("run-id", "lg"+time.Now().Format("0102-150405"), "prefix for this run's clinic IDs")
 		clinics   = fs.Int("clinics", 0, "override the workload's number of clinics")
 		slots     = fs.Int("slots", 0, "override the workload's slots per clinic")
+		protocol  = fs.String("protocol", "binary", "raft: wire protocol to the nodes: binary (where offered) or http")
 		oneHold   = fs.Bool("one-hold-per-patient", false, "raft: enforce one active hold per patient (the DynamoDB store does not)")
 		mixFlag   = fs.String("mix", "", "op mix, e.g. browse=70,hold=15,confirm=10,release=5 (default: the workload's)")
 		workers   = fs.String("workers", "8,16,32,64,128,256,512", "closed-loop step load: workers per stage")
@@ -106,7 +107,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		if *nodes == "" {
 			return fail("-target raft needs -nodes")
 		}
-		rt, err := loadgen.NewRaftTarget(client.ParseNodes(*nodes))
+		proto := client.ProtocolAuto
+		if *protocol == "http" {
+			proto = client.ProtocolHTTP
+		}
+		rt, err := loadgen.NewRaftTargetProtocol(client.ParseNodes(*nodes), proto)
 		if err != nil {
 			return fail("%v", err)
 		}
@@ -214,7 +219,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if rt, ok := tgt.(*loadgen.RaftTarget); ok {
 		st := rt.Stats()
-		fmt.Fprintf(stdout, "raft client: %d calls, %d attempts, %d redirects, %d retries\n", st.Calls, st.Attempts, st.Redirects, st.Retries)
+		fmt.Fprintf(stdout, "raft client: %d calls, %d attempts (%d binary), %d redirects, %d retries\n", st.Calls, st.Attempts, st.BinAttempts, st.Redirects, st.Retries)
 	}
 	if *csvPath != "" {
 		if err := writeFile(*csvPath, rep.WriteCSV); err != nil {

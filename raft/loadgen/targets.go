@@ -39,7 +39,13 @@ type RaftTarget struct {
 
 // NewRaftTarget connects to the Raft nodes' API addresses.
 func NewRaftTarget(nodes []string) (*RaftTarget, error) {
-	c, err := client.New(client.Config{Nodes: nodes})
+	return NewRaftTargetProtocol(nodes, client.ProtocolAuto)
+}
+
+// NewRaftTargetProtocol is NewRaftTarget with a choice of wire protocol
+// (client.ProtocolAuto = binary where offered, client.ProtocolHTTP).
+func NewRaftTargetProtocol(nodes []string, protocol string) (*RaftTarget, error) {
+	c, err := client.New(client.Config{Nodes: nodes, Protocol: protocol})
 	if err != nil {
 		return nil, err
 	}

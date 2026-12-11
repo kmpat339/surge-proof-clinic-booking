@@ -31,6 +31,9 @@ type Options struct {
 	SegmentBytes int64
 	// Wrap, if set, wraps each node's HTTP handler (e.g. to inject faults).
 	Wrap func(id string, h http.Handler) http.Handler
+	// WrapBin, if set, maps each node's binary address to the one it
+	// advertises (e.g. a fault-injecting proxy in front of it).
+	WrapBin func(id, addr string) string
 }
 
 // Cluster is a running 3-node cluster.
@@ -41,6 +44,7 @@ type Cluster struct {
 	Net  *core.SimNetwork
 	IDs  []string
 	Addr map[string]string // node ID -> HTTP API address (host:port)
+	Bin  map[string]string // node ID -> binary protocol address
 
 	mu    sync.Mutex
 	nodes map[string]*node
@@ -66,6 +70,7 @@ func (c *Cluster) SnapshotCounts() (taken, sent, installed uint64) {
 type node struct {
 	rep *replica.Replica
 	srv *http.Server
+	api *server.Server
 	ln  net.Listener
 }
 
@@ -79,7 +84,7 @@ func Start(t testing.TB, opts Options) *Cluster {
 		opts.ElectionTimeout = 200 * time.Millisecond
 	}
 	c := &Cluster{t: t, opts: opts, dir: t.TempDir(), Net: core.NewSimNetwork(1),
-		IDs: []string{"n1", "n2", "n3"}, Addr: map[string]string{}, nodes: map[string]*node{}}
+		IDs: []string{"n1", "n2", "n3"}, Addr: map[string]string{}, Bin: map[string]string{}, nodes: map[string]*node{}}
 	for _, id := range c.IDs {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -116,6 +121,27 @@ func (c *Cluster) startWith(id string, ln net.Listener) {
 	rep := replica.New(n, booking.NewFSM(), c.opts.Replica)
 	srv0 := server.New(rep, c.Addr)
 	srv0.Admin = &admin{c: c, id: id}
+	// Binary protocol on a fixed port per node (kept across restarts).
+	addr := c.Bin[id]
+	if addr == "" {
+		addr = "127.0.0.1:0"
+	}
+	var bln net.Listener
+	for i := 0; i < 50; i++ {
+		if bln, err = net.Listen("tcp", addr); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.Bin[id] = bln.Addr().String()
+	srv0.BinAddr = c.Bin[id]
+	if c.opts.WrapBin != nil {
+		srv0.BinAddr = c.opts.WrapBin(id, c.Bin[id])
+	}
+	go srv0.ServeBinary(bln)
 	var h http.Handler = srv0.Handler()
 	if c.opts.Wrap != nil {
 		h = c.opts.Wrap(id, h)
@@ -123,7 +149,7 @@ func (c *Cluster) startWith(id string, ln net.Listener) {
 	srv := &http.Server{Handler: h}
 	go srv.Serve(ln)
 	c.mu.Lock()
-	c.nodes[id] = &node{rep: rep, srv: srv, ln: ln}
+	c.nodes[id] = &node{rep: rep, srv: srv, api: srv0, ln: ln}
 	c.mu.Unlock()
 }
 
@@ -137,6 +163,7 @@ func (c *Cluster) Kill(id string) {
 		return
 	}
 	n.srv.Close()
+	n.api.CloseBinary()
 	n.rep.Node().Stop()
 	n.rep.Stop()
 	s := n.rep.Node().Status()
