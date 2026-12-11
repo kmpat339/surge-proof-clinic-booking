@@ -77,7 +77,10 @@ for phase in $PHASES; do
   faults)
     for f in "kill-leader@20s" "kill-follower@20s" "isolate-leader@20s -fault heal@40s" "transfer-leader@20s"; do
       name="fault-$(echo "${f%%@*}" | tr -d ' ')"
-      run "$name" -target raft -cost-hourly "$RAFT_COST" -workload concentrated -workers 64 -stage 60s -warmup 0s \
+      # A fixed 3,000 req/s (not 64 closed-loop workers, ~55k req/s on AWS): the
+      # history must stay small enough for raftcheck (3.4 M operations needed
+      # more than the load generator's 4 GB).
+      run "$name" -target raft -cost-hourly "$RAFT_COST" -workload concentrated -rates 3000 -stage 60s -warmup 0s -no-stop \
         -fault $f -history "/results/$STAMP/$name.history.jsonl" -timeseries "/results/$STAMP/$name.ts.csv"
       sleep 5 # let a restarted node catch up before checking
       docker run --rm --network host -v /results:/results --entrypoint raftcheck "$LOADGEN_IMAGE" \
@@ -87,6 +90,8 @@ for phase in $PHASES; do
     done ;;
   *) log "unknown phase $phase" ;;
   esac
+  # after every phase, so results survive a stopped lab session
+  [ -n "${RESULTS_BUCKET:-}" ] && aws s3 sync /results/"$STAMP" "s3://$RESULTS_BUCKET/$STAMP/" --only-show-errors
 done
 
 if [ -n "${RESULTS_BUCKET:-}" ]; then
