@@ -17,7 +17,7 @@ import (
 // newTestServer runs the real routes on a fresh in-memory store with the demo slots.
 func newTestServer(t *testing.T) *httptest.Server {
 	t.Helper()
-	s := &server{store: memstore.New(slotstore.DemoSlots(1, 2))}
+	s := &server{store: memstore.New(slotstore.DemoSlots(1, slotstore.DefaultTypes, 2))}
 	ts := httptest.NewServer(newRouter(s, slog.New(slog.NewJSONHandler(io.Discard, nil))))
 	t.Cleanup(ts.Close)
 	return ts
@@ -92,10 +92,10 @@ func TestBookingFlowAndMetrics(t *testing.T) {
 }
 
 func TestDemoSlotsSize(t *testing.T) {
-	if n := len(slotstore.DemoSlots(3, 8)); n != 48 {
+	if n := len(slotstore.DemoSlots(3, slotstore.DefaultTypes, 8)); n != 48 {
 		t.Errorf("default demo data: %d slots, want 48", n)
 	}
-	if n := len(slotstore.DemoSlots(50, 10)); n != 1000 {
+	if n := len(slotstore.DemoSlots(50, slotstore.DefaultTypes, 10)); n != 1000 {
 		t.Errorf("SEED_CLINICS=50 SEED_SLOTS_PER_TYPE=10: %d slots, want 1000", n)
 	}
 }
@@ -115,7 +115,7 @@ func TestEnvInt(t *testing.T) {
 // "duplicate" in /metrics, and both log lines carry request id, patient and outcome.
 func TestRetryIsDuplicateAndLogged(t *testing.T) {
 	var logs bytes.Buffer
-	s := &server{store: memstore.New(slotstore.DemoSlots(1, 2))}
+	s := &server{store: memstore.New(slotstore.DemoSlots(1, slotstore.DefaultTypes, 2))}
 	ts := httptest.NewServer(newRouter(s, slog.New(slog.NewJSONHandler(&logs, nil))))
 	t.Cleanup(ts.Close)
 
@@ -165,7 +165,7 @@ func TestRetryIsDuplicateAndLogged(t *testing.T) {
 // A hold without an Idempotency-Key gets 400 and its log line says bad_request.
 func TestBadRequestIsLogged(t *testing.T) {
 	var logs bytes.Buffer
-	s := &server{store: memstore.New(slotstore.DemoSlots(1, 2))}
+	s := &server{store: memstore.New(slotstore.DemoSlots(1, slotstore.DefaultTypes, 2))}
 	ts := httptest.NewServer(newRouter(s, slog.New(slog.NewJSONHandler(&logs, nil))))
 	t.Cleanup(ts.Close)
 
