@@ -1,8 +1,12 @@
 package main
 
 import (
+	"net"
+	"os/exec"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestParseCredsBlock(t *testing.T) {
@@ -138,5 +142,41 @@ func TestIsDataSource(t *testing.T) {
 		if got := isDataSource(addr); got != want {
 			t.Errorf("isDataSource(%q) = %v, want %v", addr, got, want)
 		}
+	}
+}
+
+func TestFreePortNeverZero(t *testing.T) {
+	// the verify step asks for "any free port" with 0; the port-forward must get a real one
+	if p := freePort(0); p <= 0 {
+		t.Fatalf("freePort(0) = %d, want a real port", p)
+	}
+	// a busy preferred port falls back to another free one
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	busy := l.Addr().(*net.TCPAddr).Port
+	if p := freePort(busy); p == busy || p <= 0 {
+		t.Fatalf("freePort(busy %d) = %d, want another free port", busy, p)
+	}
+}
+
+func TestStopGroupReachesChildren(t *testing.T) {
+	// like aws starting session-manager-plugin: a shell that starts a child, then waits
+	cmd := exec.Command("sh", "-c", "sleep 60 & wait")
+	ownGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Skip("no sh:", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err := stopGroup(cmd, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Wait()
+	time.Sleep(100 * time.Millisecond)
+	// no process may be left in the group, the child included
+	if err := syscall.Kill(-cmd.Process.Pid, 0); err == nil {
+		t.Fatal("a process of the group is still running after stopGroup")
 	}
 }
