@@ -1,12 +1,12 @@
 // Command seed fills the DynamoDB slot table with open slots, after wiping
 // whatever is there, so every experiment run starts from the same state.
 //
-//	go run ./src/seed -table clinic-slots -clinics 50 -per-type 10       # real AWS
-//	go run ./src/seed -table clinic-slots -clinics 1 -per-type 1 \
+//	go run ./src/seed -table clinic-slots -clinics 50 -slots-per-type 10 # real AWS
+//	go run ./src/seed -table clinic-slots -clinics 1 -slots-per-type 1 \
 //	    -endpoint http://localhost:8001                                     # DynamoDB Local
 //
 // Slots come from slotstore.DemoSlots, so their IDs match the API's demo data:
-// clinics x 2 types x per-type slots in total.
+// clinics x 2 types (covid-vaccine, flu-shot) x slots-per-type slots in total.
 package main
 
 import (
@@ -34,13 +34,13 @@ func main() {
 	table := flag.String("table", os.Getenv("TABLE_NAME"), "DynamoDB table (default: $TABLE_NAME)")
 	endpoint := flag.String("endpoint", os.Getenv("DYNAMODB_ENDPOINT"), "DynamoDB Local URL; empty = real AWS (default: $DYNAMODB_ENDPOINT)")
 	clinics := flag.Int("clinics", 3, "number of clinics")
-	perType := flag.Int("per-type", 8, "slots per appointment type per clinic (2 types)")
+	perType := flag.Int("slots-per-type", 8, "slots for each of the 2 appointment types, per clinic")
 	flag.Parse()
 	if *table == "" {
 		log.Fatal("set -table or TABLE_NAME")
 	}
 	if *clinics < 1 || *perType < 1 {
-		log.Fatal("-clinics and -per-type must be at least 1") // else it would wipe and write nothing
+		log.Fatal("-clinics and -slots-per-type must be at least 1") // else it would wipe and write nothing
 	}
 
 	// the same client the booking service uses (local copy if -endpoint is set)
