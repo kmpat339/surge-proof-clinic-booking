@@ -1,0 +1,88 @@
+# The whole Raft stack on one machine: 3 Raft nodes, the booking API on the
+# Raft backend, and a load generator. From the repo root:
+#
+#   docker compose -f raft/deploy/docker/docker-compose.yml up -d --build
+#   docker compose -f raft/deploy/docker/docker-compose.yml run --rm loadgen seed -workload demo
+#   curl "http://localhost:8080/clinics/clinic-1/slots?type=covid-vaccine"
+#   docker compose -f raft/deploy/docker/docker-compose.yml run --rm loadgen run -workload concentrated -seed-first -workers 32,64 -stage 20s
+#
+# Faults (R1-R3) need the admin endpoints, which are on here:
+#   docker compose -f raft/deploy/docker/docker-compose.yml run --rm loadgen run -workload concentrated -seed-first -workers 32 -stage 30s -fault kill-leader@10s
+#   docker compose -f raft/deploy/docker/docker-compose.yml start n1   # bring a killed node back
+#
+# The nodes keep their data in named volumes; `down -v` wipes them.
+
+x-raftnode: &raftnode
+  build:
+    context: ../../..
+    dockerfile: raft/deploy/docker/Dockerfile.raftnode
+  image: raft-node:local
+  restart: "no" # a node killed by a fault stays down until `docker compose start`
+  environment: &raftenv
+    RAFT_PEERS: n1=n1:7100,n2=n2:7100,n3=n3:7100
+    API_PEERS: n1=n1:7000,n2=n2:7000,n3=n3:7000
+    ADMIN_ENDPOINTS: "true"
+    HEARTBEAT: 50ms
+    ELECTION_TIMEOUT: 500ms
+    GOMEMLIMIT: 1GiB
+  healthcheck:
+    test: ["CMD", "wget", "-qO-", "http://localhost:7000/health"]
+    interval: 2s
+    timeout: 1s
+    retries: 15
+
+services:
+  n1:
+    <<: *raftnode
+    environment:
+      <<: *raftenv
+      RAFT_ID: n1
+    volumes: [n1-data:/data]
+    ports: ["7001:7000"]
+  n2:
+    <<: *raftnode
+    environment:
+      <<: *raftenv
+      RAFT_ID: n2
+    volumes: [n2-data:/data]
+    ports: ["7002:7000"]
+  n3:
+    <<: *raftnode
+    environment:
+      <<: *raftenv
+      RAFT_ID: n3
+    volumes: [n3-data:/data]
+    ports: ["7003:7000"]
+
+  # The team's booking service (repo root Dockerfile) on the Raft backend.
+  api:
+    build:
+      context: ../../..
+      dockerfile: Dockerfile
+    image: booking-api:local
+    environment:
+      STORE_BACKEND: raft
+      RAFT_NODES: n1:7000,n2:7000,n3:7000
+      PORT: "8080"
+    ports: ["8080:8080"]
+    depends_on:
+      n1: {condition: service_healthy}
+      n2: {condition: service_healthy}
+      n3: {condition: service_healthy}
+
+  # Runs on demand: `docker compose run --rm loadgen <seed|run> ...`.
+  loadgen:
+    build:
+      context: ../../..
+      dockerfile: raft/deploy/docker/Dockerfile.loadgen
+    image: raft-loadgen:local
+    profiles: [tools]
+    environment:
+      RAFT_NODES: n1:7000,n2:7000,n3:7000
+    volumes: [./results:/results]
+    depends_on: [n1, n2, n3]
+
+volumes:
+  n1-data:
+  n2-data:
+  n3-data:
