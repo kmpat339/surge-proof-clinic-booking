@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -118,6 +119,9 @@ func (a *App) openTunnel(ctx context.Context, target string, remote, local int) 
 	t.cmd = a.run.command(ctx, "", "aws", "ssm", "start-session", "--target", target,
 		"--document-name", "AWS-StartPortForwardingSession", "--parameters", params)
 	t.cmd.Stdout, t.cmd.Stderr = &t.out, &t.out
+	// stop the whole process group (aws and the session-manager-plugin it starts)
+	ownGroup(t.cmd)
+	t.cmd.Cancel = func() error { return stopGroup(t.cmd, syscall.SIGINT) }
 	if err := t.cmd.Start(); err != nil {
 		return nil, err
 	}
@@ -144,11 +148,11 @@ func (t *tunnel) close() {
 	if t == nil || t.cmd.Process == nil {
 		return
 	}
-	_ = t.cmd.Cancel() // an interrupt: the plugin ends the SSM session cleanly
+	_ = stopGroup(t.cmd, syscall.SIGINT) // an interrupt: the plugin ends the SSM session cleanly
 	select {
 	case <-t.done:
 	case <-time.After(5 * time.Second):
-		_ = t.cmd.Process.Kill()
+		_ = stopGroup(t.cmd, syscall.SIGKILL)
 	}
 }
 
@@ -164,11 +168,14 @@ func ssmHint(out string) string {
 	return out
 }
 
-// freePort returns preferred if it is free on this laptop, otherwise any free port.
+// freePort returns preferred if it is free on this laptop, otherwise (or for 0) a real
+// free port. Never 0: the port-forward must be told the exact port we then dial.
 func freePort(preferred int) int {
-	if l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", preferred)); err == nil {
-		l.Close()
-		return preferred
+	if preferred > 0 {
+		if l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", preferred)); err == nil {
+			l.Close()
+			return preferred
+		}
 	}
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
