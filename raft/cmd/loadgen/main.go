@@ -50,11 +50,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("loadgen "+cmd, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var (
-		target    = fs.String("target", "raft", "raft | dynamodb | api | memory")
+		target    = fs.String("target", "raft", "raft | dynamodb | postgres | api | memory")
 		nodes     = fs.String("nodes", os.Getenv("RAFT_NODES"), "raft: node API addresses, comma-separated [RAFT_NODES]")
 		apiURL    = fs.String("api", "", "api: booking API base URL")
 		table     = fs.String("table", os.Getenv("TABLE_NAME"), "dynamodb: table name [TABLE_NAME]")
 		endpoint  = fs.String("dynamo-endpoint", os.Getenv("DYNAMODB_ENDPOINT"), "dynamodb: endpoint (DynamoDB Local); empty = AWS")
+		pgURL     = fs.String("pg-url", os.Getenv("DATABASE_URL"), "postgres: connection URL, e.g. postgres://user:pw@host:5432/db?sslmode=require [DATABASE_URL]")
+		pgConns   = fs.Int("pg-conns", 64, "postgres: connection pool size")
 		workload  = fs.String("workload", loadgen.Spread, "spread | concentrated | hotslot | demo (the API's demo slots)")
 		runID     = fs.String("run-id", "lg"+time.Now().Format("0102-150405"), "prefix for this run's clinic IDs")
 		clinics   = fs.Int("clinics", 0, "override the workload's number of clinics")
@@ -128,6 +130,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return fail("-target dynamodb needs -table")
 		}
 		tgt, err = newDynamoTarget(ctx, *table, *endpoint)
+		if err != nil {
+			return fail("%v", err)
+		}
+	case "postgres":
+		if *pgURL == "" {
+			return fail("-target postgres needs -pg-url (or DATABASE_URL)")
+		}
+		tgt, err = newPostgresTarget(*pgURL, *pgConns)
 		if err != nil {
 			return fail("%v", err)
 		}

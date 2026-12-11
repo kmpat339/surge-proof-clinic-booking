@@ -70,6 +70,18 @@ services:
       n2: {condition: service_healthy}
       n3: {condition: service_healthy}
 
+  # Managed-SQL baseline, locally (on AWS it is Aurora or RDS PostgreSQL):
+  #   docker compose -f raft/deploy/docker/docker-compose.yml --profile baseline up -d postgres
+  #   docker compose -f raft/deploy/docker/docker-compose.yml run --rm loadgen run -target postgres \
+  #     -pg-url 'postgres://postgres:booking@postgres:5432/postgres?sslmode=disable' -workload hotslot -seed-first
+  postgres:
+    image: postgres:16
+    profiles: [baseline]
+    environment:
+      POSTGRES_PASSWORD: booking
+    command: ["postgres", "-c", "max_connections=300"]
+    ports: ["5432:5432"]
+
   # Runs on demand: `docker compose run --rm loadgen <seed|run> ...`.
   loadgen:
     build:
