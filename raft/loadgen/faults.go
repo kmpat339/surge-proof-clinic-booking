@@ -22,6 +22,9 @@ const (
 	KillFollower  = "kill-follower"  // R2
 	IsolateLeader = "isolate-leader" // R3
 	Heal          = "heal"           // undo isolate on every node
+	// TransferLeader is a planned leader change (a deploy or restart): the
+	// leader hands over without an election timeout.
+	TransferLeader = "transfer-leader"
 )
 
 // Fault is one scheduled fault: Kind at At after the run starts.
@@ -41,9 +44,9 @@ func ParseFault(s string) (Fault, error) {
 		return Fault{}, fmt.Errorf("fault %q: %v", s, err)
 	}
 	switch kind {
-	case KillLeader, KillFollower, IsolateLeader, Heal:
+	case KillLeader, KillFollower, IsolateLeader, Heal, TransferLeader:
 	default:
-		return Fault{}, fmt.Errorf("fault %q: unknown kind (want %s, %s, %s or %s)", s, KillLeader, KillFollower, IsolateLeader, Heal)
+		return Fault{}, fmt.Errorf("fault %q: unknown kind (want %s, %s, %s, %s or %s)", s, KillLeader, KillFollower, IsolateLeader, Heal, TransferLeader)
 	}
 	return Fault{At: d, Kind: kind}, nil
 }
@@ -182,6 +185,13 @@ func (in *RaftInjector) Inject(ctx context.Context, kind string) FaultEvent {
 			}
 			err = post(leader.addr, wire.PathAdminIsolate, wire.IsolateRequest{Peers: peers})
 		}
+	case TransferLeader:
+		if leader == nil {
+			err = fmt.Errorf("no leader to transfer from")
+			break
+		}
+		ev.Node = leader.st.ID
+		err = post(leader.addr, wire.PathAdminTransfer, wire.TransferRequest{})
 	case KillFollower:
 		if len(followers) == 0 {
 			err = fmt.Errorf("no reachable follower")
@@ -220,8 +230,11 @@ type FaultReport struct {
 	// succeed for a few ms after the fault is requested, before the crash or
 	// partition takes effect, so "first write after the fault" would mislead.)
 	WritesResumed float64
-	// RecoveredTo95: seconds until writes/s were back to 95% of the pre-fault
-	// rate for two seconds in a row (E5's metric). -1 if never.
+	// PreAnsweredPerSec: requests/s answered (any definite answer) in the
+	// whole seconds before the fault.
+	PreAnsweredPerSec float64
+	// RecoveredTo95: seconds until answered requests/s were back to 95% of
+	// the pre-fault rate, averaged over two seconds (E5's metric). -1 if never.
 	RecoveredTo95 float64
 	// FailedDuringRecovery: requests that got no definite answer (unknown or
 	// error) between the fault and recovery.
@@ -268,21 +281,37 @@ func (r *runner) analyzeFaults(t0 int64, events []FaultEvent, series []Second) [
 			// No real pause (e.g. a follower died): writes never stopped.
 			fr.WritesResumed = 0
 		}
-		if fr.WritesResumed < 0 && len(writes) > 0 {
-			// Gap to the end of the run (or the 60 s limit) if writes never resumed.
-			last := min(limit, writes[len(writes)-1].end)
-			if g := float64(last-prev) / 1e9; g > fr.LongestWriteGap {
+		if fr.WritesResumed < 0 {
+			// Writes never resumed: the gap runs from the last write (or the
+			// fault) to the end of the run, capped at the 60 s window.
+			end := min(float64(len(series)), ev.At+60)
+			if g := end - float64(prev-t0)/1e9; g > fr.LongestWriteGap {
 				fr.LongestWriteGap = g
 			}
 		}
-		// Recovery to 95% of the pre-fault write rate, two 1-second buckets in a row.
+		// Recovery: answered requests/s back to 95% of the pre-fault rate,
+		// averaged over two whole 1-second buckets after the fault (the last,
+		// partial bucket is never used). Answered requests, not successful
+		// writes: as a clinic fills up, more holds are (correctly) rejected,
+		// so the write rate falls during any run and would make a recovered
+		// system look unrecovered. The write gap above measures the pause.
 		startSec := int(ev.At)
-		target := 0.95 * fr.PreWritesPerSec
+		var preSum, preN int
+		for _, s := range series {
+			if s.T < startSec && s.T >= startSec-10 {
+				preSum += s.Answered
+				preN++
+			}
+		}
+		if preN > 0 {
+			fr.PreAnsweredPerSec = float64(preSum) / float64(preN)
+		}
+		target := 0.95 * fr.PreAnsweredPerSec
 		for i := range series {
-			if series[i].T <= startSec || i+1 >= len(series) {
+			if series[i].T <= startSec || i+2 >= len(series) {
 				continue
 			}
-			if float64(series[i].WritesOK) >= target && float64(series[i+1].WritesOK) >= target {
+			if float64(series[i].Answered+series[i+1].Answered)/2 >= target {
 				fr.RecoveredTo95 = float64(series[i].T) - ev.At
 				break
 			}

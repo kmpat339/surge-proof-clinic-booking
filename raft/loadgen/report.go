@@ -83,7 +83,7 @@ func (r Report) PrintFaults(w io.Writer) {
 	if len(r.Faults) == 0 {
 		return
 	}
-	fmt.Fprintf(w, "%-15s %7s %-5s %9s %14s %14s %15s %8s\n", "fault", "at", "node", "pre w/s",
+	fmt.Fprintf(w, "%-15s %7s %-5s %9s %9s %14s %14s %15s %8s\n", "fault", "at", "node", "pre req/s", "pre w/s",
 		"longest gap", "writes resumed", "back to 95%", "failed")
 	sec := func(v float64) string {
 		if v < 0 {
@@ -96,8 +96,8 @@ func (r Report) PrintFaults(w io.Writer) {
 		if f.Event.Err != "" {
 			node = "ERR"
 		}
-		fmt.Fprintf(w, "%-15s %6.1fs %-5s %9.0f %14s %14s %15s %8d\n", f.Event.Kind, f.Event.At, node,
-			f.PreWritesPerSec, sec(f.LongestWriteGap), sec(f.WritesResumed), sec(f.RecoveredTo95), f.FailedDuringRecovery)
+		fmt.Fprintf(w, "%-15s %6.1fs %-5s %9.0f %9.0f %14s %14s %15s %8d\n", f.Event.Kind, f.Event.At, node,
+			f.PreAnsweredPerSec, f.PreWritesPerSec, sec(f.LongestWriteGap), sec(f.WritesResumed), sec(f.RecoveredTo95), f.FailedDuringRecovery)
 		if f.Event.Err != "" {
 			fmt.Fprintf(w, "    error: %s\n", f.Event.Err)
 		}

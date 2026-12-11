@@ -307,3 +307,46 @@ func TestIsolateLeaderThenHeal(t *testing.T) {
 		t.Fatalf("healing disrupted writes for %.2fs", rep.Faults[1].LongestWriteGap)
 	}
 }
+
+// A planned leader change: the leader hands over with TimeoutNow, so writes
+// pause for far less than an election timeout, and the history stays correct.
+func TestTransferLeaderMidRun(t *testing.T) {
+	lc := localcluster.Start(t, localcluster.Options{})
+	old := lc.Leader(3 * time.Second)
+	tgt, _ := NewRaftTarget(lc.Addrs())
+	inj, _ := NewRaftInjector(lc.Addrs())
+	ds := Dataset{RunID: "f4", Workload: Concentrated, Clinics: 1, SlotsPerClinic: 40000}
+	ctx := context.Background()
+	if err := tgt.Seed(ctx, ds); err != nil {
+		t.Fatal(err)
+	}
+	histPath := filepath.Join(t.TempDir(), "h.jsonl")
+	hw, _ := history.Create(histPath)
+	rep, err := Run(ctx, Config{Data: ds, Mix: DefaultMix(Concentrated), Workers: []int{16}, Stage: 3 * time.Second,
+		Faults: []Fault{{At: 1200 * time.Millisecond, Kind: TransferLeader}}, Injector: inj, History: hw}, tgt)
+	hw.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := rep.Faults[0]
+	if f.Event.Err != "" || f.Event.Node != old {
+		t.Fatalf("fault event %+v, leader was %s", f.Event, old)
+	}
+	// The localcluster election timeout is 200 ms; a transfer must beat it.
+	if f.LongestWriteGap >= 0.2 {
+		t.Fatalf("write gap %.3fs during a planned transfer", f.LongestWriteGap)
+	}
+	if now := lc.Leader(time.Second); now == old {
+		t.Fatal("leadership did not move")
+	}
+	ops, _ := history.ReadFiles(histPath)
+	d := lc.Converge(5 * time.Second)
+	var cr check.Report
+	check.State(&cr, d)
+	check.History(&cr, d, ops)
+	check.Finish(&cr)
+	if !cr.Pass {
+		t.Fatalf("history check after transfer: %+v", cr)
+	}
+	t.Logf("transfer write gap %.3fs", f.LongestWriteGap)
+}
