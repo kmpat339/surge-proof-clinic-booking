@@ -6,12 +6,17 @@
 #   scripts/e2-run-all.sh rush naive 1    # one approach + server count: 4 slot counts x 3 repeats
 #   scripts/e2-run-all.sh rush lock 4
 #   scripts/e2-run-all.sh step            # conditional, 4 servers: max holds/s at 1 and 1,000 slots
+#   scripts/e2-run-all.sh metrics         # fill in CloudWatch numbers for runs that don't have them yet
 #
 # Each rush run: seed -> rush (Locust in AWS) -> check (history log + table) -> one
 # row in results/e2/summary.csv. A run already in the summary is skipped, so the
 # same command picks up where it stopped (e.g. after the Learner Lab keys expired).
+# Every run starts and ends in its own clock minutes (nothing else writes to the
+# table in them), so CloudWatch's 1-minute numbers belong to that run alone: DynamoDB
+# failed conditional writes, write units, throttles, and booking-server CPU go to
+# results/e2/metrics.csv a few minutes after each group (CloudWatch reports late).
 # Change the crowd with PEAK=500 scripts/e2-run-all.sh rush ...  (default 200).
-# Needs go, jq, and a deployed stack (./setup.sh deploy).
+# Needs go, jq, the aws cli, and a deployed stack (./setup.sh deploy).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."      # repo root, so ./setup.sh and go run ./src/check work
@@ -65,14 +70,73 @@ hold_stats() {
   awk -F, '$2 == "POST /holds" { print $3","$4","$10","$12","$17","$19 }' "$1/locust_stats.csv"
 }
 
+# tf_out NAME: one output of the deployed stack (table, cluster, service names)
+tf_out() { terraform -chdir=infra/terraform output -raw "$1"; }
+
+# wait_until EPOCH: sleep until the clock reaches EPOCH (unix seconds)
+wait_until() {
+  local now; now=$(date +%s)
+  if [ "$1" -gt "$now" ]; then sleep $(( $1 - now )); fi
+}
+
+# next_minute [EPOCH]: unix time of the full minute after EPOCH (default: now)
+next_minute() { local t=${1:-$(date +%s)}; echo $(( (t / 60 + 1) * 60 )); }
+
+# run_window DIR: "start,end" in unix seconds, Locust's first and last stats line
+run_window() {
+  local h="$1/locust_stats_history.csv"
+  echo "$(awk -F, 'NR==2 {print $1; exit}' "$h"),$(tail -1 "$h" | cut -d, -f1)"
+}
+
+# iso EPOCH: the time as 2026-12-12T15:04:00Z (macOS date -r, Linux date -d)
+iso() { date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
+
+# cw NAMESPACE METRIC STAT START END DIMENSION...: one CloudWatch number over the
+# minutes START..END. Sum adds the minutes up, Maximum takes the highest, Average
+# averages them. No data points (nothing happened) prints 0
+cw() {
+  local ns=$1 metric=$2 stat=$3 start=$4 end=$5; shift 5
+  aws cloudwatch get-metric-statistics --namespace "$ns" --metric-name "$metric" --statistics "$stat" \
+    --dimensions "$@" --start-time "$(iso "$start")" --end-time "$(iso "$end")" --period 60 --output json |
+    jq -r --arg s "$stat" '[.Datapoints[][$s]] |
+      if length == 0 then 0 elif $s == "Sum" then add elif $s == "Maximum" then max else add / length end'
+}
+
+# metrics: CloudWatch numbers for every run in summary.csv and step.csv that isn't in
+# metrics.csv yet. Skips runs that ended under 3 minutes ago (CloudWatch is late)
+metrics() {
+  local table cluster service f start end run from to
+  table=$(tf_out table_name); cluster=$(tf_out cluster_name); service=$(tf_out service_name)
+  [ -f "$OUT/metrics.csv" ] || echo "run,conditional_check_failed,write_units,write_throttles,cpu_avg_pct,cpu_max_pct" > "$OUT/metrics.csv"
+  for f in "$OUT/summary.csv" "$OUT/step.csv"; do
+    [ -f "$f" ] || continue
+    # the last three columns of every row are run_start, run_end, run
+    awk -F, 'NR > 1 { print $(NF-2), $(NF-1), $NF }' "$f" | while read -r start end run; do
+      if grep -q "^$run," "$OUT/metrics.csv"; then continue; fi
+      if [ $(( $(date +%s) - end )) -lt 180 ]; then say "metrics for $run: too fresh, run '$0 metrics' later"; continue; fi
+      from=$(( start / 60 * 60 )); to=$(next_minute "$end")   # whole minutes around the run
+      echo "$run,$(cw AWS/DynamoDB ConditionalCheckFailedRequests Sum $from $to Name=TableName,Value="$table"),$(cw AWS/DynamoDB ConsumedWriteCapacityUnits Sum $from $to Name=TableName,Value="$table"),$(cw AWS/DynamoDB WriteThrottleEvents Sum $from $to Name=TableName,Value="$table"),$(cw AWS/ECS CPUUtilization Average $from $to Name=ClusterName,Value="$cluster" Name=ServiceName,Value="$service"),$(cw AWS/ECS CPUUtilization Maximum $from $to Name=ClusterName,Value="$cluster" Name=ServiceName,Value="$service")" >> "$OUT/metrics.csv"
+      say "metrics saved for $run"
+    done
+  done
+}
+
+# fetch_metrics: wait until CloudWatch has the last run, then fill metrics.csv
+fetch_metrics() {
+  say "waiting 3 minutes for CloudWatch to catch up"
+  sleep 180
+  metrics
+}
+
 # rush MODE TASKS: all slot counts x repeats for one approach and server count
 rush() {
   local mode=$1 tasks=$2 table
   case "$mode" in naive|lock|conditional) ;; *) die "mode must be naive, lock or conditional" ;; esac
-  table=$(terraform -chdir=infra/terraform output -raw table_name)
+  table=$(tf_out table_name)
 
-  [ -f "$OUT/summary.csv" ] || echo "approach,servers,slots,rep,peak,hold_ok,slots_double_held,extra_winners,double_booked_slots,lost_bookings,check_exit,hold_requests,hold_failures,holds_per_s,p50_ms,p95_ms,p99_ms,error_pct,run" > "$OUT/summary.csv"
+  [ -f "$OUT/summary.csv" ] || echo "approach,servers,slots,rep,peak,hold_ok,slots_double_held,extra_winners,double_booked_slots,lost_bookings,check_exit,hold_requests,hold_failures,holds_per_s,p50_ms,p95_ms,p99_ms,error_pct,run_start,run_end,run" > "$OUT/summary.csv"
   deploy "$mode" "$tasks"
+  local quiet=0   # the next run may only start writing after this time (the end of the last run's minute)
 
   for slots in $SLOT_COUNTS; do
     for rep in $(seq 1 "$REPS"); do
@@ -82,7 +146,9 @@ rush() {
       fi
       local name="E2-$mode-${tasks}srv-${slots}slots-r$rep" dir code
       say "run $name"
+      wait_until "$quiet"         # the last run's final minute is over before the seed writes
       seed "$slots"
+      wait_until "$(next_minute)" # and the seed's minute is over before the rush starts
 
       # the rush: nobody before the spike (BASE=0), then PEAK patients arrive almost
       # at once (RATE 1000/s), no pauses, and nearly every action is a hold
@@ -102,20 +168,24 @@ rush() {
       c=$(jq -r '[.hold_outcomes.ok // 0, .double_held_slots, .extra_winners, .double_booked_slots, (.lost_bookings // [] | length)] | join(",")' "$dir/check.json")
       s=$(hold_stats "$dir")
       [ -n "$s" ] || die "no POST /holds row in $dir/locust_stats.csv"
-      local err
+      local err win
       err=$(echo "$s" | awk -F, '{ printf "%.3f", ($1 > 0 ? 100 * $2 / $1 : 0) }')
-      echo "$mode,$tasks,$slots,$rep,$PEAK,$c,$code,$s,$err,$(basename "$dir")" >> "$OUT/summary.csv"
+      win=$(run_window "$dir")
+      quiet=$(next_minute "${win#*,}")   # ${win#*,} = the end time (text after the comma)
+      echo "$mode,$tasks,$slots,$rep,$PEAK,$c,$code,$s,$err,$win,$(basename "$dir")" >> "$OUT/summary.csv"
       say "saved: $mode,$tasks,$slots,$rep -> $c (check exit $code)"
     done
   done
+  fetch_metrics
 }
 
 # step: conditional on 4 servers, 10 more patients every minute until p95 > 500 ms or
 # errors > 1% (Locust's step shape stops there). Once with 1 slot (every write on one
 # DynamoDB item) and once with 1,000, to see if one popular slot lowers the max
 step() {
-  [ -f "$OUT/step.csv" ] || echo "slots,max_users,max_req_per_s,p95_ms,error_pct,stopped_by_slo,run" > "$OUT/step.csv"
+  [ -f "$OUT/step.csv" ] || echo "slots,max_users,max_req_per_s,p95_ms,error_pct,stopped_by_slo,run_start,run_end,run" > "$OUT/step.csv"
   deploy conditional 4
+  local quiet=0
   for slots in 1 1000; do
     if grep -q "^$slots," "$OUT/step.csv"; then
       say "skip step test with $slots slots (already in step.csv)"
@@ -123,20 +193,27 @@ step() {
     fi
     local name="E2-step-conditional-4srv-${slots}slots" dir
     say "run $name"
+    wait_until "$quiet"
     seed "$slots"
+    wait_until "$(next_minute)"
     dir=$(loadtest "$name" --shape step --workload concentrated \
       -e THINK_MIN=0 -e THINK_MAX=0 -e MIX=1,99,1,0)
     [ -f "$dir/summary.json" ] || die "no summary.json in $dir"
-    jq -r --arg s "$slots" --arg run "$(basename "$dir")" \
-      '[$s, .max_sustainable.users, .max_sustainable.rps, .max_sustainable.p95_ms, .max_sustainable.error_pct, .stopped_by_slo, $run] | map(tostring) | join(",")' \
+    local win
+    win=$(run_window "$dir")
+    quiet=$(next_minute "${win#*,}")
+    jq -r --arg s "$slots" --arg win "$win" --arg run "$(basename "$dir")" \
+      '[$s, .max_sustainable.users, .max_sustainable.rps, .max_sustainable.p95_ms, .max_sustainable.error_pct, .stopped_by_slo, $win, $run] | map(tostring) | join(",")' \
       "$dir/summary.json" >> "$OUT/step.csv"
     say "saved step test, $slots slots"
   done
+  fetch_metrics
 }
 
 case "${1:-}" in
   rush) [ $# -eq 3 ] || die "usage: $0 rush naive|lock|conditional 1|4"; rush "$2" "$3" ;;
   step) step ;;
-  *) die "usage: $0 rush naive|lock|conditional 1|4   or   $0 step" ;;
+  metrics) metrics ;;
+  *) die "usage: $0 rush naive|lock|conditional 1|4   or   $0 step   or   $0 metrics" ;;
 esac
 say "done"
