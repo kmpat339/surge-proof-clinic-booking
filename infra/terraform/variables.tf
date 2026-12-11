@@ -103,6 +103,13 @@ variable "store_backend" {
   }
 }
 
+# E3 (Milena): how long a cached slot list lives, in ms, passed as CACHE_TTL_MS.
+# Empty = not set (the service's own default); 0 = no cache.
+variable "cache_ttl_ms" {
+  type    = string
+  default = ""
+}
+
 # Extra env vars for the booking container, e.g. { CACHE_TTL_MS = "1000" } (E3).
 # Merged last, so it can also override a default.
 variable "extra_env" {
@@ -235,6 +242,20 @@ variable "grafana_image_tag" {
 variable "discovery_image_tag" {
   type    = string
   default = "latest"
+}
+
+# ------------------------------------------------------------ in-region load generator
+
+# Size of one Locust task (./setup.sh loadtest). One Locust process per vCPU sends roughly
+# 4-5k requests/s, so 2 vCPU covers the booking service at 8 tasks
+variable "loadgen_cpu" {
+  type    = number
+  default = 2048
+}
+
+variable "loadgen_memory" {
+  type    = number
+  default = 4096
 }
 
 # ------------------------------------------------------------ data

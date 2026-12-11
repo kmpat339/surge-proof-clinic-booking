@@ -67,6 +67,8 @@ jobs:
           for c in prometheus grafana discovery; do
             docker build --platform linux/amd64 infra/monitoring/$c
           done
+      - name: Build the load generator image
+        run: docker build --platform linux/amd64 locust
       - name: Check Prometheus config
         run: docker run --rm -v "$PWD/infra/monitoring/prometheus:/p:ro" --entrypoint promtool prom/prometheus:v3.5.0 check config /p/prometheus.yml
       - name: Check Grafana dashboards are valid JSON
@@ -99,4 +101,4 @@ jobs:
       - uses: actions/checkout@v4
       # shellcheck ships on the GitHub ubuntu runners; settings in .shellcheckrc
       - name: Shellcheck
-        run: shellcheck -x setup.sh infra/scripts/*.sh locust/run.sh
+        run: shellcheck -x setup.sh infra/scripts/*.sh locust/run.sh locust/cloud.sh

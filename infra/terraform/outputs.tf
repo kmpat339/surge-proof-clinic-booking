@@ -90,6 +90,28 @@ output "operator_cidrs" {
   value       = var.operator_cidrs
 }
 
+output "loadgen_task_family" {
+  description = "Used by ./setup.sh loadtest"
+  value       = module.loadgen.task_family
+}
+
+output "loadgen_security_group_id" {
+  value = module.loadgen.security_group_id
+}
+
+output "loadgen_log_group" {
+  value = module.loadgen.log_group_name
+}
+
+output "loadgen_bucket" {
+  description = "Where in-region runs upload their results"
+  value       = module.loadgen.bucket
+}
+
+output "public_subnet_ids" {
+  value = module.network.public_subnet_ids
+}
+
 output "dashboard_url" {
   value = module.dashboard.url
 }

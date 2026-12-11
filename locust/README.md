@@ -8,6 +8,12 @@ One load-test suite for every experiment (E1-E6). It drives the booking API the 
 locust/run.sh --host alb --name E1-4tasks-spread --shape step -e THINK_MIN=0 -e THINK_MAX=0
 ```
 
+**From inside AWS** (the numbers the report should use: no laptop network in them), the same options go to the wizard, and the results land in the same `results/local/` folder:
+
+```bash
+./setup.sh loadtest --name E1-4tasks-spread --shape step -e THINK_MIN=0 -e THINK_MAX=0
+```
+
 `--host alb` uses the deployed stack's ALB (`infra/terraform` output); any URL works, e.g. `--host http://localhost:8080`. It uses the local `locust` (2.47.0, `pip install -r locust/requirements.txt`) or, without one, the same version in Docker.
 
 Every run goes to `results/local/<name>-<UTC>/` (gitignored):
@@ -76,7 +82,7 @@ locust/run.sh --host alb --name E5-F1 --shape spike -e SPIKE_AT=30 -e SPIKE_HOLD
 - **Seed before every run: `./setup.sh seed`.** A fresh deploy's table is empty, and booked slots stay booked: a second run on the same data fights over leftovers. Seeding wipes and refills the table.
 - **Seed enough slots.** Bookings use slots up: at 50 confirms/s, 1,000 slots last 20 seconds and the spread workload turns into a concentrated one. Seed for `bookings/s × run length` (e.g. `SEED_CLINICS=500 SEED_SLOTS_PER_TYPE=50` = 50,000 slots).
 - **One Locust process tops out around 4-5k req/s** (measured on a laptop against a local container: throughput flattened while latency rose). Use `--processes -1` or the in-region load generator, and check Locust's CPU, so the client is never the bottleneck.
-- **Run from inside AWS for real numbers.** From a laptop every request carries ~25 ms of network.
+- **Run from inside AWS for real numbers:** `./setup.sh loadtest ...`. From a laptop every request carries ~30 ms of network (measured on AWS: median 32 ms from Boston).
 
 ## The history log
 

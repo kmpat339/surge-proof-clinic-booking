@@ -1,7 +1,9 @@
 package main
 
 import (
+	"fmt"
 	"net"
+	"os"
 	"os/exec"
 	"strings"
 	"syscall"
@@ -178,5 +180,36 @@ func TestStopGroupReachesChildren(t *testing.T) {
 	// no process may be left in the group, the child included
 	if err := syscall.Kill(-cmd.Process.Pid, 0); err == nil {
 		t.Fatal("a process of the group is still running after stopGroup")
+	}
+}
+
+func TestLoadtestArgs(t *testing.T) {
+	a := &App{run: &Runner{}, root: t.TempDir()}
+	cmd, env, name := a.loadtestArgs([]string{"--name", "E1-4", "--shape", "step", "-e", "SEED_CLINICS=7"}, "http://alb")
+	got := strings.Join(cmd, " ")
+	if name != "E1-4" || !strings.Contains(got, "--host http://alb") || !strings.Contains(got, "--processes -1") {
+		t.Fatalf("name=%q cmd=%q", name, got)
+	}
+	if _, ok := env["SEED_CLINICS"]; ok {
+		t.Error("an explicit -e SEED_CLINICS must not be overridden")
+	}
+	cmd, _, _ = a.loadtestArgs([]string{"--host", "alb", "--processes", "1"}, "http://alb")
+	if got := strings.Join(cmd, " "); got != "--host http://alb --processes 1" {
+		t.Fatalf("--host alb / --processes kept as given: %q", got)
+	}
+}
+
+func TestLoadtestSummary(t *testing.T) {
+	dir := t.TempDir()
+	csvData := "Type,Name,Request Count,Failure Count,Median Response Time,Requests/s,50%,95%,99%\n" +
+		"GET,GET /x,10,0,3,1.0,3,5,7\n,Aggregated,2289,0,32,19.1,32,48,130\n"
+	os.WriteFile(dir+"/locust_stats.csv", []byte(csvData), 0o644)
+	os.WriteFile(dir+"/summary.json", []byte(`{"max_sustainable":{"users":90,"rps":4613.4,"p95_ms":21}}`), 0o644)
+	rows := loadtestSummary(dir)
+	all := fmt.Sprint(rows)
+	for _, want := range []string{"2289 (0 failures)", "19.1 req/s", "p95 48 ms", "4613 req/s at 90 users"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("summary is missing %q: %v", want, rows)
+		}
 	}
 }

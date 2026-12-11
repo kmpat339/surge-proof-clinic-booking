@@ -26,6 +26,7 @@ Environment variables on every task (`terraform -chdir=infra/terraform output bo
 | `TABLE_NAME` | `clinic-slots` | | Khush |
 | `HOLD_MODE` | `conditional` (default), `naive`, `lock` | `./setup.sh deploy --set hold_mode=naive` | Khush (E2) |
 | `STORE_BACKEND` | `dynamodb` or `raft` | `--set store_backend=raft` | Khush / Nishit (E6) |
+| `CACHE_TTL_MS` | `1000` (only when `cache_ttl_ms` is set) | `./setup.sh deploy --set cache_ttl_ms=1000` | Milena (E3) |
 | `REDIS_ADDR` | `clinic-redis.xxxx.cache.amazonaws.com:6379` | | Milena |
 | `WAITING_ROOM_QUEUE_URL` | `https://sqs.us-east-1.amazonaws.com/<acct>/clinic-waiting-room` | | Milena |
 
