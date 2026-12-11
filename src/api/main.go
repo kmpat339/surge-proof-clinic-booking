@@ -129,7 +129,7 @@ func newStore(ctx context.Context) (slotstore.Store, string, error) {
 		}
 		// demo size comes from the env, so load tests can ask for more slots (single task only)
 		clinics, perType := envInt("SEED_CLINICS", 3), envInt("SEED_SLOTS_PER_TYPE", 8)
-		return memstore.New(slotstore.DemoSlots(clinics, perType)), "memory", nil
+		return memstore.New(slotstore.DemoSlots(clinics, slotstore.DefaultTypes, perType)), "memory", nil
 	case "dynamodb":
 		table := os.Getenv("TABLE_NAME")
 		if table == "" {

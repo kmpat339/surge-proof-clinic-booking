@@ -4,9 +4,11 @@
 //	go run ./src/seed -table clinic-slots -clinics 50 -slots-per-type 10 # real AWS
 //	go run ./src/seed -table clinic-slots -clinics 1 -slots-per-type 1 \
 //	    -endpoint http://localhost:8001                                     # DynamoDB Local
+//	go run ./src/seed -table clinic-slots -types covid-vaccine,flu-shot,checkup ...
 //
 // Slots come from slotstore.DemoSlots, so their IDs match the API's demo data:
-// clinics x 2 types (covid-vaccine, flu-shot) x slots-per-type slots in total.
+// clinics x types x slots-per-type slots in total. -types defaults to
+// covid-vaccine,flu-shot, the same as the API's in-memory demo.
 package main
 
 import (
@@ -16,6 +18,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -34,13 +37,18 @@ func main() {
 	table := flag.String("table", os.Getenv("TABLE_NAME"), "DynamoDB table (default: $TABLE_NAME)")
 	endpoint := flag.String("endpoint", os.Getenv("DYNAMODB_ENDPOINT"), "DynamoDB Local URL; empty = real AWS (default: $DYNAMODB_ENDPOINT)")
 	clinics := flag.Int("clinics", 3, "number of clinics")
-	perType := flag.Int("slots-per-type", 8, "slots for each of the 2 appointment types, per clinic")
+	typeList := flag.String("types", strings.Join(slotstore.DefaultTypes, ","), "appointment types, comma-separated")
+	perType := flag.Int("slots-per-type", 8, "slots for each appointment type, per clinic")
 	flag.Parse()
 	if *table == "" {
 		log.Fatal("set -table or TABLE_NAME")
 	}
 	if *clinics < 1 || *perType < 1 {
 		log.Fatal("-clinics and -slots-per-type must be at least 1") // else it would wipe and write nothing
+	}
+	types, err := parseTypes(*typeList)
+	if err != nil {
+		log.Fatal(err)
 	}
 
 	// the same client the booking service uses (local copy if -endpoint is set)
@@ -65,12 +73,35 @@ func main() {
 	}
 
 	// 3. write fresh open slots
-	slots := slotstore.DemoSlots(*clinics, *perType)
+	slots := slotstore.DemoSlots(*clinics, types, *perType)
 	if err := putSlots(ctx, db, *table, slots); err != nil {
 		log.Fatal("put: ", err)
 	}
-	log.Printf("table %s: deleted %d old items, wrote %d open slots (%d clinics x 2 types x %d) in %s",
-		*table, deleted, len(slots), *clinics, *perType, time.Since(start).Round(time.Millisecond))
+	log.Printf("table %s: deleted %d old items, wrote %d open slots (%d clinics x %d types x %d) in %s",
+		*table, deleted, len(slots), *clinics, len(types), *perType, time.Since(start).Round(time.Millisecond))
+}
+
+// parseTypes splits "covid-vaccine, flu-shot" into its types, trimming spaces.
+// Output: the types, or an error if the list is empty or repeats a type
+// (a repeated type would get two blocks of slots under the same name).
+func parseTypes(list string) ([]string, error) {
+	var types []string
+	seen := map[string]bool{}
+	for _, t := range strings.Split(list, ",") {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue // allows a trailing comma
+		}
+		if seen[t] {
+			return nil, fmt.Errorf("-types repeats %q", t)
+		}
+		seen[t] = true
+		types = append(types, t)
+	}
+	if len(types) == 0 {
+		return nil, errors.New("-types needs at least one appointment type")
+	}
+	return types, nil
 }
 
 // createTableIfMissing creates the slot table (clinic_id partition key, slot_id
