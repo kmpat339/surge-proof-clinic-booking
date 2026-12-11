@@ -148,7 +148,7 @@ func (s *Server) binHandle(req *wire.BinRequest) []byte {
 			break
 		}
 		var open []slotstore.Slot
-		open, err = s.rep.ListOpen(ctx, req.ClinicID, req.Type)
+		open, err = s.rep.ListOpenView(ctx, req.ClinicID, req.Type)
 		resp.Slots = make([]wire.Slot, len(open))
 		for i, sl := range open {
 			resp.Slots[i] = wire.Slot{ClinicID: sl.ClinicID, SlotID: sl.SlotID, Type: sl.Type, Start: sl.Start}

@@ -46,6 +46,18 @@ func (r *Replica) submitReceipt(ctx context.Context, t booking.CmdType, h slotst
 // answer reflects every hold, confirm and release that completed before it was
 // called. See reads.go for how.
 func (r *Replica) ListOpen(ctx context.Context, clinicID, apptType string) ([]slotstore.Slot, error) {
+	open, err := r.ListOpenView(ctx, clinicID, apptType)
+	if err != nil {
+		return nil, err
+	}
+	// The state machine's list is shared with its cache; hand out a copy.
+	return append([]slotstore.Slot{}, open...), nil
+}
+
+// ListOpenView is ListOpen without the copy: the result is shared with the
+// state machine's cache and must not be modified. The server uses it, since
+// it copies every slot into its wire format anyway.
+func (r *Replica) ListOpenView(ctx context.Context, clinicID, apptType string) ([]slotstore.Slot, error) {
 	return leasedRead(r, ctx, func() []slotstore.Slot {
 		return r.fsm.ListOpen(clinicID, apptType, r.readTime())
 	})

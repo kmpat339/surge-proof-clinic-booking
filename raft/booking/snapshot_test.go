@@ -191,3 +191,68 @@ func TestSnapshotSizeAndSpeed(t *testing.T) {
 		float64(len(data))/(1<<20), enc.Round(time.Millisecond), time.Since(start).Round(time.Millisecond))
 	_ = slotstore.HoldDuration
 }
+
+// The ListOpen cache must always give exactly what a fresh scan gives: after
+// every applied entry, at times that move past hold expiries with no command
+// applied in between, and after a restore.
+func TestListOpenCacheMatchesFreshScan(t *testing.T) {
+	for seed := int64(1); seed <= 4; seed++ {
+		entries := randomLog(seed, 400)
+		f := NewFSM()
+		rng := rand.New(rand.NewSource(seed))
+		check := func(at time.Time) {
+			for _, c := range []string{"c0", "c1", "c2"} {
+				got := f.ListOpen(c, "covid", at)
+				f.mu.RLock()
+				want, _ := f.scanOpen(c, "covid", at)
+				f.mu.RUnlock()
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("seed %d, %s at %v: cached %v, fresh %v", seed, c, at, got, want)
+				}
+			}
+		}
+		for i, e := range entries {
+			if _, err := f.Apply(e); err != nil {
+				t.Fatal(err)
+			}
+			now := f.Now()
+			check(now)
+			check(now) // second read hits the cache
+			// Reads later in time, as holds run out with nothing applied.
+			for j := 0; j < 3; j++ {
+				now = now.Add(time.Duration(rng.Intn(400)) * time.Second)
+				check(now)
+			}
+			if i%150 == 149 {
+				idx, data := f.Snapshot()
+				if err := f.Restore(idx, data); err != nil {
+					t.Fatal(err)
+				}
+				check(f.Now())
+			}
+		}
+	}
+}
+
+// BenchmarkListOpen10kSlots: listing a 10,000-slot clinic from the cache
+// versus a fresh scan and sort.
+func BenchmarkListOpen10kSlots(b *testing.B) {
+	f := NewFSM()
+	var cmds []Command
+	for i := 0; i < 10000; i++ {
+		cmds = append(cmds, Command{Type: CmdSeedSlot, Clinic: "c0", ID: fmt.Sprintf("s%05d", i), ApptTyp: "covid", Start: t0.Add(time.Duration(i) * time.Minute)})
+	}
+	f.Apply(core.Entry{Index: 1, Data: EncodeBatch(Batch{Stamp: t0, Cmds: cmds})})
+	b.Run("cached", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			f.ListOpen("c0", "covid", t0)
+		}
+	})
+	b.Run("scan", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			f.mu.RLock()
+			f.scanOpen("c0", "covid", t0)
+			f.mu.RUnlock()
+		}
+	})
+}

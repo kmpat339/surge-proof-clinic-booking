@@ -208,6 +208,11 @@ func (f *FSM) Restore(index uint64, data []byte) error {
 	f.slots, f.pools, f.byClinic, f.active = g.slots, g.pools, g.byClinic, g.active
 	f.idem, f.idemQ, f.now, f.policy, f.stats = g.idem, g.idemQ, g.now, g.policy, g.stats
 	f.applied = g.applied
+	// The cache's clinic versions restart with the new state; drop it all.
+	f.clinicVer = map[string]uint64{}
+	f.listMu.Lock()
+	f.lists = map[string]listEntry{}
+	f.listMu.Unlock()
 	close(f.notify)
 	f.notify = make(chan struct{})
 	return nil

@@ -179,7 +179,7 @@ func (s *Server) slots(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := s.ctx(r)
 	defer cancel()
-	open, err := s.rep.ListOpen(ctx, clinic, typ)
+	open, err := s.rep.ListOpenView(ctx, clinic, typ)
 	if err != nil {
 		s.fail(w, err)
 		return

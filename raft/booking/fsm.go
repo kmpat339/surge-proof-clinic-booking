@@ -81,6 +81,21 @@ type FSM struct {
 	applied  uint64
 	stats    Stats
 	notify   chan struct{} // closed and replaced after every Apply
+
+	// ListOpen cache (see listCache below). clinicVer counts changes per
+	// clinic; a cached list is reused while its clinic's version is unchanged
+	// and no hold in it has expired since.
+	clinicVer map[string]uint64
+	listMu    sync.Mutex
+	lists     map[string]listEntry
+}
+
+// listEntry is one cached ListOpen answer.
+type listEntry struct {
+	ver        uint64
+	at         time.Time // the time it was computed for
+	validUntil time.Time // the first moment a hold in the clinic expires after at
+	out        []slotstore.Slot
 }
 
 // NewFSM returns an empty state machine.
@@ -93,6 +108,9 @@ func NewFSM() *FSM {
 		idem:     map[string]idemRecord{},
 		policy:   DefaultPolicy,
 		notify:   make(chan struct{}),
+
+		clinicVer: map[string]uint64{},
+		lists:     map[string]listEntry{},
 	}
 }
 
@@ -136,6 +154,9 @@ func (f *FSM) Apply(e core.Entry) ([]Outcome, error) {
 }
 
 func (f *FSM) apply(c Command) Result {
+	if c.Type != CmdSetPolicy {
+		f.clinicVer[c.Clinic]++ // anything in this clinic may have changed
+	}
 	switch c.Type {
 	case CmdSeedSlot:
 		return f.seedSlot(c)
@@ -416,9 +437,40 @@ func (f *FSM) WaitApplied(ctx context.Context, index uint64) error {
 
 // ListOpen returns the open slots (and pools with doses left) of one
 // appointment type at a clinic, as of time now.
+//
+// Answers are cached per clinic and type. A cached answer is reused while
+// nothing in the clinic has changed (its version) and no hold in it has run
+// out since it was computed (validUntil): exactly when a fresh scan would
+// return the same list. In a surge most reads hit the cache, so listing a
+// big clinic costs a map lookup instead of a scan and a sort.
+//
+// The returned slice is shared with the cache: callers must not modify it.
 func (f *FSM) ListOpen(clinic, apptType string, now time.Time) []slotstore.Slot {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
+	ck := clinic + "\x00" + apptType
+	ver := f.clinicVer[clinic]
+	f.listMu.Lock()
+	e, ok := f.lists[ck]
+	f.listMu.Unlock()
+	if ok && e.ver == ver && !now.Before(e.at) && now.Before(e.validUntil) {
+		return e.out
+	}
+	out, validUntil := f.scanOpen(clinic, apptType, now)
+	f.listMu.Lock()
+	f.lists[ck] = listEntry{ver: ver, at: now, validUntil: validUntil, out: out}
+	f.listMu.Unlock()
+	return out
+}
+
+// farFuture marks a list that no expiry can change.
+var farFuture = time.Unix(1<<62, 0)
+
+// scanOpen computes ListOpen from scratch. It also returns the first time
+// after now at which a hold in the clinic expires (when the list can change
+// without any command being applied). Caller holds f.mu.
+func (f *FSM) scanOpen(clinic, apptType string, now time.Time) ([]slotstore.Slot, time.Time) {
+	validUntil := farFuture
 	out := []slotstore.Slot{} // never nil, so the API returns [] like the other stores
 	for _, k := range f.byClinic[clinic] {
 		if s, ok := f.slots[k]; ok {
@@ -428,12 +480,24 @@ func (f *FSM) ListOpen(clinic, apptType string, now time.Time) []slotstore.Slot 
 			if s.Status == slotstore.StatusOpen || (s.Status == slotstore.StatusHeld && !now.Before(s.HoldUntil)) {
 				out = append(out, slotstore.Slot{ClinicID: s.ClinicID, SlotID: s.SlotID, Type: s.Type,
 					Start: s.Start, Status: slotstore.StatusOpen})
+			} else if s.Status == slotstore.StatusHeld && s.HoldUntil.Before(validUntil) {
+				validUntil = s.HoldUntil
 			}
 			continue
 		}
-		if p, ok := f.pools[k]; ok && p.typ == apptType && f.dosesAvailable(p, now) > 0 {
-			out = append(out, slotstore.Slot{ClinicID: p.clinic, SlotID: p.id, Type: p.typ,
-				Start: p.start, Status: slotstore.StatusOpen})
+		if p, ok := f.pools[k]; ok && p.typ == apptType {
+			if f.dosesAvailable(p, now) > 0 {
+				out = append(out, slotstore.Slot{ClinicID: p.clinic, SlotID: p.id, Type: p.typ,
+					Start: p.start, Status: slotstore.StatusOpen})
+			}
+			for _, q := range p.expiryQ { // FIFO by expiry: the first one after now is the next change
+				if now.Before(q.expires) {
+					if q.expires.Before(validUntil) {
+						validUntil = q.expires
+					}
+					break
+				}
+			}
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -442,7 +506,7 @@ func (f *FSM) ListOpen(clinic, apptType string, now time.Time) []slotstore.Slot 
 		}
 		return out[i].SlotID < out[j].SlotID
 	})
-	return out
+	return out, validUntil
 }
 
 // dosesAvailable counts remaining doses plus holds that have expired by now
