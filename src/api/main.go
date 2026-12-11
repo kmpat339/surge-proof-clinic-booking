@@ -23,6 +23,7 @@ import (
 	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore"
 	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore/dynamostore"
 	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore/memstore"
+	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore/pgstore"
 )
 
 // server holds the one thing every handler needs: the slot store.
@@ -117,7 +118,9 @@ func newRouter(s *server, logger *slog.Logger) *gin.Engine {
 //   - "memory" (default when unset): in-memory demo slots, for laptops, one server only
 //   - "dynamodb": the table in TABLE_NAME (required). DYNAMODB_ENDPOINT, if set,
 //     points at DynamoDB Local instead of AWS. HOLD_MODE picks E2's hold approach
-//   - "raft": placeholder until the Raft store is wired in (E6)
+//   - "raft": the Raft store (E6); RAFT_NODES lists the nodes' API addresses
+//   - "postgres": the managed-SQL baseline (E6; Aurora/RDS PostgreSQL);
+//     DATABASE_URL is required, PG_MAX_CONNS sizes the pool (default 64)
 //
 // Output: the store, a description for the startup log, or an error.
 func newStore(ctx context.Context) (slotstore.Store, string, error) {
@@ -158,8 +161,24 @@ func newStore(ctx context.Context) (slotstore.Store, string, error) {
 			return nil, "", err
 		}
 		return rc, "raft", nil
+	case "postgres":
+		if mode := os.Getenv("HOLD_MODE"); mode != "" && mode != "conditional" {
+			return nil, "", fmt.Errorf("HOLD_MODE=%s needs STORE_BACKEND=dynamodb", mode)
+		}
+		url := os.Getenv("DATABASE_URL")
+		if url == "" {
+			return nil, "", errors.New("STORE_BACKEND=postgres needs DATABASE_URL")
+		}
+		pg, err := pgstore.Open(url, envInt("PG_MAX_CONNS", 64))
+		if err != nil {
+			return nil, "", err
+		}
+		if err := pg.EnsureSchema(ctx); err != nil {
+			return nil, "", fmt.Errorf("postgres schema: %w", err)
+		}
+		return pg, "postgres", nil
 	default:
-		return nil, "", fmt.Errorf("unknown STORE_BACKEND %q (want memory, dynamodb or raft)", backend)
+		return nil, "", fmt.Errorf("unknown STORE_BACKEND %q (want memory, dynamodb, raft or postgres)", backend)
 	}
 }
 
