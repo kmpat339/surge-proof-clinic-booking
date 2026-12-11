@@ -161,7 +161,7 @@ variable "aurora_serverless_max_acu" {
 }
 
 variable "rds" {
-  description = "Create an RDS PostgreSQL Multi-AZ instance (the classic managed-SQL baseline)."
+  description = "Create an RDS PostgreSQL instance (the classic managed-SQL baseline); Multi-AZ in the ideal profile, single-AZ in Learner Lab, which refuses Multi-AZ."
   type        = bool
   default     = false
 }

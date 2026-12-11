@@ -50,7 +50,7 @@ output "estimated_cost_per_hour" {
     loadgen    = local.loadgen_count * lookup(var.hourly_prices, local.loadgen_type, 0)
     monitoring = var.monitoring ? lookup(var.hourly_prices, local.p.monitor_type, 0) : 0
     aurora     = var.aurora && local.aurora_class != "db.serverless" ? 2 * lookup(var.hourly_prices, local.aurora_class, 0) : 0
-    rds        = var.rds ? 2 * lookup(var.hourly_prices, local.rds_class, 0) : 0 # Multi-AZ bills a standby
+    rds        = var.rds ? (local.p.rds_multi_az ? 2 : 1) * lookup(var.hourly_prices, local.rds_class, 0) : 0 # Multi-AZ bills a standby
   }
 }
 

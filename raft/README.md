@@ -172,6 +172,9 @@ python3 ../../scripts/e6/summarize.py ../../../results/<stamp>
 terraform destroy                               # stop paying
 ```
 
+On Windows, the PowerShell scripts do the same: `raft/scripts/e6/push-images.ps1`
+and `raft/scripts/e6/remote-run.ps1` (`-Log`, `-Fetch`).
+
 `profile = "learnerlab"` (default) fits AWS Academy Learner Lab: large or
 smaller instances, gp3 disks, no IAM creation (it uses `LabInstanceProfile`).
 `profile = "ideal"` is the design for our own account: local NVMe for the WAL

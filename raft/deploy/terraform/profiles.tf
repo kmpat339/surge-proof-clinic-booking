@@ -10,6 +10,7 @@ locals {
       aurora_class     = "db.t4g.medium"
       rds_class        = "db.t4g.medium"
       create_iam       = false
+      rds_multi_az     = false # Learner Lab refuses Multi-AZ RDS
       aurora_io_opt    = false
       gomemlimit_ratio = 0.75
     }
@@ -22,6 +23,7 @@ locals {
       aurora_class     = "db.r7g.large"
       rds_class        = "db.m7g.large"
       create_iam       = true
+      rds_multi_az     = true
       aurora_io_opt    = true
       gomemlimit_ratio = 0.8
     }

@@ -144,6 +144,7 @@ module "baselines" {
   aurora_io_optimized = local.p.aurora_io_opt
   rds                 = var.rds
   rds_class           = local.rds_class
+  rds_multi_az        = local.p.rds_multi_az
 }
 
 module "loadgen" {

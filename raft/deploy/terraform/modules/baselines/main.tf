@@ -16,6 +16,10 @@ variable "aurora_max_acu" { type = number }
 variable "aurora_io_optimized" { type = bool }
 variable "rds" { type = bool }
 variable "rds_class" { type = string }
+variable "rds_multi_az" {
+  type    = bool
+  default = true
+}
 
 # ---------------------------------------------------------------- DynamoDB
 
@@ -103,7 +107,7 @@ resource "aws_db_instance" "rds" {
   db_name                = "booking"
   username               = "booking"
   password               = random_password.db[0].result
-  multi_az               = true
+  multi_az               = var.rds_multi_az
   db_subnet_group_name   = aws_db_subnet_group.db[0].name
   vpc_security_group_ids = [var.security_group_id]
   publicly_accessible    = false
