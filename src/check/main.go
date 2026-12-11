@@ -7,8 +7,11 @@
 //	go run ./src/check -table e2-local -endpoint http://localhost:8001 results/local/...
 //
 // It counts, per slot:
-//   - winners: different patients told "you got it" (hold ok). More than one is a
-//     double hold, E2's main number. A patient's retries count once.
+//   - winners: different patients told "you got it" (hold ok) while another
+//     patient's hold on that slot was still live. Each extra one is a double hold,
+//     E2's main number. A hold stays live until its release, its expiry, or forever
+//     once confirmed, so a patient who legally takes a slot someone released or
+//     let expire is not counted. A patient's retries count once.
 //   - confirms: different patients whose booking succeeded (confirm ok). More than
 //     one is a real double-booking and must never happen.
 //
@@ -16,8 +19,9 @@
 // "booked" whose slot isn't booked by them in the table is a lost booking. Run it
 // before the next seed, since seeding wipes the table.
 //
-// It prints a summary, saves check.json in the run folder, and exits 1 only for a
-// real double-booking or a lost booking (double holds are what E2 measures).
+// It prints a summary and saves check.json in the run folder. Exit codes:
+// 0 = fine (double holds are what E2 measures, not a failure), 1 = a real
+// double-booking or a lost booking, 2 = the check itself couldn't run.
 package main
 
 import (
@@ -46,7 +50,10 @@ type line struct {
 	Clinic  string `json:"clinic"`
 	Slot    string `json:"slot"`
 	Patient string `json:"patient"`
-	Outcome string `json:"outcome"` // ok, slot_taken, hold_expired, unknown, ...
+	Outcome string `json:"outcome"`    // ok, slot_taken, hold_expired, unknown, ...
+	Start   int64  `json:"start"`      // unix ns, when the client sent it
+	End     int64  `json:"end"`        // unix ns, when the client got the answer
+	Expires int64  `json:"expires_at"` // unix ns, the hold's expiry (hold ok only)
 }
 
 // result is what the check found. It is printed and saved as check.json.
@@ -61,6 +68,7 @@ type result struct {
 	ExtraWinners     int            `json:"extra_winners"`     // sum over slots of (winners - 1)
 	DoubleHeldSlots  int            `json:"double_held_slots"` // slots with 2+ winners
 	ConfirmOutcomes  map[string]int `json:"confirm_outcomes"`  // e.g. {"ok": 10, "hold_expired": 9}
+	ReleaseOutcomes  map[string]int `json:"release_outcomes"`  // e.g. {"ok": 3}
 	SlotsBooked      int            `json:"slots_booked"`      // slots with at least one confirm ok
 	DoubleBookedSlot int            `json:"double_booked_slots"`
 
@@ -75,13 +83,13 @@ func main() {
 	endpoint := flag.String("endpoint", "", "DynamoDB Local URL; empty = real AWS")
 	flag.Parse()
 	if flag.NArg() != 1 {
-		log.Fatal("usage: check [-table T] [-endpoint URL] <run folder>")
+		die("usage: check [-table T] [-endpoint URL] <run folder>")
 	}
 	runDir := flag.Arg(0)
 
 	lines, files, err := readHistory(runDir)
 	if err != nil {
-		log.Fatal(err)
+		die(err)
 	}
 	r := summarize(lines)
 	r.Run, r.Lines, r.Files = filepath.Base(runDir), len(lines), files
@@ -90,24 +98,31 @@ func main() {
 		ctx := context.Background()
 		db, err := dynamostore.NewClient(ctx, *endpoint)
 		if err != nil {
-			log.Fatal(err)
+			die(err)
 		}
 		r.TableChecked = true
 		r.LostBookings, err = lostBookings(ctx, r.confirmed, dynamoLookup(db, *table))
 		if err != nil {
-			log.Fatal("table check: ", err)
+			die("table check: ", err)
 		}
 	}
 
 	printSummary(r)
 	out, _ := json.MarshalIndent(r, "", "  ")
 	if err := os.WriteFile(filepath.Join(runDir, "check.json"), append(out, '\n'), 0o644); err != nil {
-		log.Fatal(err)
+		die(err)
 	}
 
 	if r.DoubleBookedSlot > 0 || len(r.LostBookings) > 0 {
 		os.Exit(1) // a real correctness failure
 	}
+}
+
+// die reports that the check itself couldn't run and exits with 2, so a script
+// can tell it apart from exit 1 (a real correctness failure).
+func die(v ...any) {
+	log.Print(v...)
+	os.Exit(2)
 }
 
 // readHistory reads every .jsonl file in <dir>/history (or <dir> itself if it has
@@ -149,24 +164,30 @@ func readHistory(dir string) ([]line, int, error) {
 	return lines, len(paths), nil
 }
 
-// summarize counts outcomes and, per slot, the different patients who held or booked it.
+// hold is one successful hold, and how long it stayed live.
+type hold struct {
+	patient     string
+	start, live int64 // unix ns: when it was asked for, and when it stopped being live
+}
+
+// forever marks a hold that was confirmed: a booked slot stays taken.
+const forever = int64(1) << 62
+
+// defaultHold is used when a history line has no expires_at (5 minutes, in ns).
+const defaultHold = int64(5 * 60 * 1e9)
+
+// summarize counts outcomes and, per slot, the double holds and double-bookings.
 func summarize(lines []line) result {
 	r := result{
 		HoldOutcomes:    map[string]int{},
 		ConfirmOutcomes: map[string]int{},
+		ReleaseOutcomes: map[string]int{},
 		WinnersPerSlot:  map[int]int{},
 		confirmed:       map[string][]string{},
 	}
-	holders := map[string]map[string]bool{}    // slot key -> set of patients with hold ok
-	confirmers := map[string]map[string]bool{} // slot key -> set of patients with confirm ok
-
-	// add puts patient p in slot k's set (a set, so a patient's retries count once)
-	add := func(sets map[string]map[string]bool, k, p string) {
-		if sets[k] == nil {
-			sets[k] = map[string]bool{}
-		}
-		sets[k][p] = true
-	}
+	holds := map[string][]hold{}                // slot key -> successful holds
+	releases := map[string]map[string][]int64{} // slot key -> patient -> end times of release ok
+	confirms := map[string]map[string]int64{}   // slot key -> patient -> earliest confirm ok start
 
 	for _, l := range lines {
 		k := l.Clinic + "/" + l.Slot
@@ -174,25 +195,69 @@ func summarize(lines []line) result {
 		case "hold":
 			r.HoldOutcomes[l.Outcome]++
 			if l.Outcome == "ok" {
-				add(holders, k, l.Patient)
+				live := l.Expires
+				if live == 0 {
+					live = l.Start + defaultHold
+				}
+				holds[k] = append(holds[k], hold{patient: l.Patient, start: l.Start, live: live})
 			}
 		case "confirm":
 			r.ConfirmOutcomes[l.Outcome]++
 			if l.Outcome == "ok" {
-				add(confirmers, k, l.Patient)
+				if confirms[k] == nil {
+					confirms[k] = map[string]int64{}
+				}
+				if t, seen := confirms[k][l.Patient]; !seen || l.Start < t {
+					confirms[k][l.Patient] = l.Start
+				}
+			}
+		case "release":
+			r.ReleaseOutcomes[l.Outcome]++
+			if l.Outcome == "ok" {
+				if releases[k] == nil {
+					releases[k] = map[string][]int64{}
+				}
+				releases[k][l.Patient] = append(releases[k][l.Patient], l.End)
 			}
 		}
 	}
 
-	for _, patients := range holders {
+	for k, hs := range holds {
+		// cut each hold short at its patient's first release after it, and make it
+		// live forever if its patient confirmed this slot after taking it
+		for i := range hs {
+			h := &hs[i]
+			for _, rel := range releases[k][h.patient] {
+				if rel >= h.start && rel < h.live {
+					h.live = rel
+				}
+			}
+			if t, ok := confirms[k][h.patient]; ok && t >= h.start {
+				h.live = forever
+			}
+		}
+
+		// in time order, a hold is a double hold if it started while a DIFFERENT
+		// patient's earlier hold on this slot was still live
+		sort.Slice(hs, func(i, j int) bool { return hs[i].start < hs[j].start })
+		extra := map[string]bool{} // patients counted as extra winners (a patient counts once)
+		for i, h := range hs {
+			for _, e := range hs[:i] { // only holds that started earlier
+				if e.patient != h.patient && h.start < e.live {
+					extra[h.patient] = true
+					break
+				}
+			}
+		}
 		r.SlotsHeld++
-		r.WinnersPerSlot[len(patients)]++
-		r.ExtraWinners += len(patients) - 1
-		if len(patients) > 1 {
+		r.WinnersPerSlot[1+len(extra)]++
+		r.ExtraWinners += len(extra)
+		if len(extra) > 0 {
 			r.DoubleHeldSlots++
 		}
 	}
-	for k, patients := range confirmers {
+
+	for k, patients := range confirms {
 		r.SlotsBooked++
 		if len(patients) > 1 {
 			r.DoubleBookedSlot++
@@ -274,6 +339,7 @@ func printSummary(r result) {
 
 	fmt.Printf("confirms   %s\n", outcomes(r.ConfirmOutcomes))
 	fmt.Printf("           %d slots booked, double-booked slots (2+ confirms): %d\n", r.SlotsBooked, r.DoubleBookedSlot)
+	fmt.Printf("releases   %s\n", outcomes(r.ReleaseOutcomes))
 
 	if r.TableChecked {
 		fmt.Printf("table      %d confirmed bookings checked, %d lost\n", countConfirmed(r.confirmed), len(r.LostBookings))

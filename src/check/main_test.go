@@ -9,9 +9,21 @@ import (
 	"testing"
 )
 
-// h is a short way to write one history line in the tests.
+// sec is one second in unix nanoseconds, for readable test times.
+const sec = int64(1e9)
+
+// clock hands out increasing times, so lines written in order happen in order.
+var clock int64
+
+// h is a short way to write one history line in the tests; each call happens
+// one second after the previous one, and holds expire 5 minutes after they start.
 func h(op, slot, patient, outcome string) line {
-	return line{Op: op, Clinic: "clinic-1", Slot: slot, Patient: patient, Outcome: outcome}
+	clock += sec
+	l := line{Op: op, Clinic: "clinic-1", Slot: slot, Patient: patient, Outcome: outcome, Start: clock, End: clock + sec/10}
+	if op == "hold" && outcome == "ok" {
+		l.Expires = clock + 300*sec
+	}
+	return l
 }
 
 // Naive-like run: slot A has 3 winners, slot B has 1. Only one patient per slot
@@ -110,5 +122,51 @@ func TestReadHistory(t *testing.T) {
 	}
 	if _, _, err := readHistory(t.TempDir()); err == nil {
 		t.Fatal("expected an error for a folder with no history")
+	}
+}
+
+// A patient who takes a slot after the first one RELEASED it is not a double hold.
+func TestHoldAfterReleaseIsNotExtra(t *testing.T) {
+	r := summarize([]line{h("hold", "A", "p1", "ok"), h("release", "A", "p1", "ok"), h("hold", "A", "p2", "ok")})
+	if r.ExtraWinners != 0 || r.ReleaseOutcomes["ok"] != 1 {
+		t.Fatalf("legal re-hold after release counted as extra: %+v", r)
+	}
+}
+
+// A patient who takes a slot after the first one's hold EXPIRED is not a double hold.
+func TestHoldAfterExpiryIsNotExtra(t *testing.T) {
+	first := h("hold", "A", "p1", "ok")
+	later := h("hold", "A", "p2", "ok")
+	later.Start = first.Expires + sec // p2 holds after p1's 5 minutes ran out
+	r := summarize([]line{first, later})
+	if r.ExtraWinners != 0 {
+		t.Fatalf("legal re-hold after expiry counted as extra: %+v", r)
+	}
+}
+
+// Two holds by different patients while both are live is still caught, and a
+// confirmed hold stays live even past its expiry (booked is final).
+func TestOverlappingHoldsAreExtra(t *testing.T) {
+	r := summarize([]line{h("hold", "A", "p1", "ok"), h("hold", "A", "p2", "ok")})
+	if r.ExtraWinners != 1 || r.DoubleHeldSlots != 1 {
+		t.Fatalf("overlapping holds not caught: %+v", r)
+	}
+
+	booked := h("hold", "B", "p3", "ok")
+	confirm := h("confirm", "B", "p3", "ok")
+	late := h("hold", "B", "p4", "ok")
+	late.Start = booked.Expires + sec // after p3's hold time, but p3 had BOOKED it
+	r = summarize([]line{booked, confirm, late})
+	if r.ExtraWinners != 1 {
+		t.Fatalf("a hold on a booked slot must count as extra: %+v", r)
+	}
+}
+
+// The first winner can still be an extra winner later: p1 releases, p2 takes it,
+// then p1 grabs it again while p2 holds it.
+func TestFirstWinnerCanBeExtraLater(t *testing.T) {
+	r := summarize([]line{h("hold", "A", "p1", "ok"), h("release", "A", "p1", "ok"), h("hold", "A", "p2", "ok"), h("hold", "A", "p1", "ok")})
+	if r.ExtraWinners != 1 {
+		t.Fatalf("p1's second hold overlaps p2's: want 1 extra, got %+v", r)
 	}
 }
