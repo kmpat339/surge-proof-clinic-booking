@@ -6,6 +6,7 @@
 #   run-exp.sh                    # the default set (about 3.5 h on AWS)
 #   run-exp.sh ratio coldsurge    # just these phases
 #   QUICK=1 run-exp.sh ratio      # fewer points and shorter runs (a dry run)
+#   RATIO_BACKENDS=dynamodb RATIOS=0.5 run-exp.sh ratio   # redo one point
 #
 # Phases (each writes JSON/CSV under /results/<stamp>/ and syncs it to S3):
 #   ratio      E7  demand:supply sweep (rejection-heavy vs not), Raft vs DynamoDB
@@ -39,6 +40,8 @@ MIX=hold=80,confirm=20 # no releases: every slot is either free or gone
 log "experiments $PHASES -> $OUT (quick=$QUICK)"
 
 backends() {
+  # shellcheck disable=SC2086 # a space-separated list
+  if [ -n "${RATIO_BACKENDS:-}" ]; then printf '%s\n' $RATIO_BACKENDS; return; fi # e.g. "dynamodb" to redo one
   echo raft
   if [ -n "${TABLE_NAME:-}" ]; then echo dynamodb; echo dynamodb-precheck; fi
   if [ -n "${DATABASE_URL:-}" ]; then echo postgres; fi

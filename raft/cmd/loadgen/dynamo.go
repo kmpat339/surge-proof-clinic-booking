@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/smithy-go"
 
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/loadgen"
 	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore"
@@ -89,6 +91,14 @@ func (t *dynamoTarget) Extra() map[string]float64 {
 	return map[string]float64{"precheck_reads": float64(t.precheckReads.Load()), "precheck_skipped_writes": float64(t.precheckSkips.Load())}
 }
 
+func isThrottle(code string) bool {
+	switch code {
+	case "ProvisionedThroughputExceededException", "ThrottlingException", "RequestLimitExceeded":
+		return true
+	}
+	return false
+}
+
 func attrS(item map[string]types.AttributeValue, name string) string {
 	if v, ok := item[name].(*types.AttributeValueMemberS); ok {
 		return v.Value
@@ -161,21 +171,27 @@ func (t *dynamoTarget) Seed(ctx context.Context, d loadgen.Dataset) error {
 	}
 }
 
+// writeBatch writes 25 items, retrying throttled and unprocessed ones until
+// the seed's deadline. One clinic is one partition key, which takes only
+// about 1,000 writes/s: seeding a hot clinic is throttled for minutes, which
+// is expected, not an error.
 func (t *dynamoTarget) writeBatch(ctx context.Context, reqs []types.WriteRequest) error {
 	backoff := 50 * time.Millisecond
-	for attempt := 0; len(reqs) > 0; attempt++ {
+	for len(reqs) > 0 {
 		out, err := t.db.BatchWriteItem(ctx, &dynamodb.BatchWriteItemInput{
 			RequestItems: map[string][]types.WriteRequest{t.table: reqs},
 		})
-		if err != nil {
+		var api smithy.APIError
+		switch {
+		case err == nil:
+			reqs = out.UnprocessedItems[t.table]
+			if len(reqs) == 0 {
+				return nil
+			}
+		case errors.As(err, &api) && isThrottle(api.ErrorCode()):
+			// the whole batch was throttled: wait and send it again
+		default:
 			return fmt.Errorf("batch write: %w", err)
-		}
-		reqs = out.UnprocessedItems[t.table]
-		if len(reqs) == 0 {
-			return nil
-		}
-		if attempt > 20 {
-			return fmt.Errorf("batch write: %d items still unprocessed after retries", len(reqs))
 		}
 		select {
 		case <-time.After(backoff):
