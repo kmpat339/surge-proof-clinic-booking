@@ -38,6 +38,12 @@ type Hold struct {
 	SlotID    string
 	PatientID string
 	ExpiresAt time.Time
+	// Replayed is true when Hold answered a retry (same patient, same
+	// idempotency key) with the original receipt and wrote nothing. Only the
+	// server's metrics and logs use it; it is never sent to clients.
+	// The memory and DynamoDB stores set it; the Raft store doesn't yet, so its
+	// retries are counted as "held" instead of "duplicate".
+	Replayed bool
 }
 
 // Errors every store returns, so callers can check them with errors.Is
