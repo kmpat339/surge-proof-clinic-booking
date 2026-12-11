@@ -43,8 +43,10 @@ for k in PG_NAME PG_COST QUICK REPS RATIO_RATE RATIO_STAGE RATIO_WARMUP RATIOS R
   CU_OUTAGES CU_RATE BATCHES BATCH_RATES BATCH_STAGE DISK SNAP_STATES SNAP_RATE SNAP_STAGE MR_RATES MR_STAGE SOAK_MIN SOAK_RATE; do
   [ -n "${!k:-}" ] && ENVS="$ENVS $k='${!k}'"
 done
+# systemd-run, not nohup: SSM stops a command's whole process tree after its
+# 1-hour execution timeout, which killed earlier runs mid-way.
 CMD="mkdir -p /opt/exp && aws s3 cp s3://$BUCKET/scripts/exp/ /opt/exp/ --recursive --only-show-errors && sed -i 's/\r$//' /opt/exp/*.sh && chmod +x /opt/exp/*.sh && \
-nohup env $ENVS /opt/exp/run-exp.sh $* > /results/exp-$STAMP.log 2>&1 < /dev/null & echo started"
+systemd-run --unit=exp-$STAMP --collect --quiet --setenv=HOME=/root /bin/bash -c \"env $ENVS /opt/exp/run-exp.sh $* > /results/exp-$STAMP.log 2>&1\" && echo started"
 ssm "$CMD"
 echo "experiments $* started on $LG; results: s3://$BUCKET/$STAMP/"
 echo "  follow:  raft/scripts/exp/remote-exp.sh --log"

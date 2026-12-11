@@ -44,7 +44,9 @@ foreach ($k in "PG_NAME", "PG_COST", "STAGE", "WARMUP", "WORKERS", "RATES", "SUR
   $v = [Environment]::GetEnvironmentVariable($k)
   if ($v) { $envs += " $k='$v'" }
 }
+# systemd-run, not nohup: SSM stops a command's whole process tree after its
+# 1-hour execution timeout, which killed earlier runs mid-way.
 $cmd = "aws s3 cp s3://$Bucket/scripts/run-e6.sh /usr/local/bin/run-e6.sh --only-show-errors && sed -i 's/\r$//' /usr/local/bin/run-e6.sh && chmod +x /usr/local/bin/run-e6.sh && " +
-  "nohup env $envs /usr/local/bin/run-e6.sh $($Phases -join ' ') > /results/e6-$stamp.log 2>&1 < /dev/null & echo started"
+  "systemd-run --unit=e6-$stamp --collect --quiet --setenv=HOME=/root /bin/bash -c `"env $envs /usr/local/bin/run-e6.sh $($Phases -join ' ') > /results/e6-$stamp.log 2>&1`" && echo started"
 Invoke-Ssm $cmd
 Write-Host "E6 $($Phases -join ' ') started on $LG. Follow: .\raft\scripts\e6\remote-run.ps1 -Log ; results: .\raft\scripts\e6\remote-run.ps1 -Fetch"

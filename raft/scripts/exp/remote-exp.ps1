@@ -56,8 +56,10 @@ foreach ($k in $names.Split(" ")) {
   $v = [Environment]::GetEnvironmentVariable($k)
   if ($v) { $envs += " $k='$v'" }
 }
+# systemd-run, not nohup: SSM stops a command's whole process tree after its
+# 1-hour execution timeout, which killed earlier runs mid-way.
 $cmd = "mkdir -p /opt/exp && aws s3 cp s3://$Bucket/scripts/exp/ /opt/exp/ --recursive --only-show-errors && sed -i 's/\r$//' /opt/exp/*.sh && chmod +x /opt/exp/*.sh && " +
-  "nohup env $envs /opt/exp/run-exp.sh $($Phases -join ' ') > /results/exp-$Stamp.log 2>&1 < /dev/null & echo started"
+  "systemd-run --unit=exp-$Stamp --collect --quiet --setenv=HOME=/root /bin/bash -c `"env $envs /opt/exp/run-exp.sh $($Phases -join ' ') > /results/exp-$Stamp.log 2>&1`" && echo started"
 Invoke-Ssm $cmd
 Write-Host "experiments $($Phases -join ' ') started on $LG; results: s3://$Bucket/$Stamp/"
 Write-Host "  follow:  .\raft\scripts\exp\remote-exp.ps1 -Log"
