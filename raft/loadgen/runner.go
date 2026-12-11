@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/client"
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/history"
 	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore"
 )
@@ -89,6 +90,7 @@ const (
 	OutUnknown        = history.Unknown // timeout / store unavailable: outcome unknown
 	OutError          = history.Error   // any other failure (e.g. throttling)
 	OutOverload       = "overload"      // open loop: too many requests in flight, not sent
+	OutBusy           = history.Busy    // the store shed it (admission control): not applied
 )
 
 // Outcome classifies a store error.
@@ -104,6 +106,8 @@ func Outcome(err error) string {
 		return OutNotFound
 	case errors.Is(err, slotstore.ErrHoldExpired):
 		return OutHoldExpired
+	case errors.Is(err, client.ErrBusy):
+		return OutBusy
 	case errors.Is(err, context.DeadlineExceeded), IsUnknown(err):
 		return OutUnknown
 	}

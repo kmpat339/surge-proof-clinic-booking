@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -204,4 +206,28 @@ func startDroppingProxy(t *testing.T, addr string, dropped *atomic.Bool) string 
 		}
 	}()
 	return ln.Addr().String()
+}
+
+// A shed request (429 busy) is either retried after a backoff or, with
+// NoRetryBusy, reported at once as ErrBusy, never as an unknown outcome.
+func TestBusyAnswers(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == wire.PathStatus {
+			w.Write([]byte(`{"id":"n1"}`)) // no bin_addr: HTTP only
+			return
+		}
+		w.WriteHeader(http.StatusTooManyRequests)
+		w.Write([]byte(`{"error":"busy"}`))
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	c, _ := New(Config{Nodes: []string{srv.URL}, NoRetryBusy: true})
+	if _, err := c.Hold(ctx, "c1", "a", "p", "k"); !errors.Is(err, ErrBusy) {
+		t.Fatalf("NoRetryBusy: got %v", err)
+	}
+	c, _ = New(Config{Nodes: []string{srv.URL}, MaxRetryTime: 200 * time.Millisecond, BackoffBase: 5 * time.Millisecond})
+	_, err := c.Hold(ctx, "c1", "a", "p", "k")
+	if !errors.Is(err, ErrUnavailable) || c.Stats().Retries == 0 {
+		t.Fatalf("retrying client: %v, %+v", err, c.Stats())
+	}
 }

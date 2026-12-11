@@ -48,6 +48,9 @@ var (
 	ErrLeadershipLost = errors.New("replica: leadership lost before commit; retry with the same idempotency key")
 	// ErrStopped is returned after Stop.
 	ErrStopped = errors.New("replica: stopped")
+	// ErrBusy means the leader is shedding load: the request was NOT applied
+	// (it never entered the log), so retrying later is always safe.
+	ErrBusy = errors.New("replica: overloaded, request not applied; retry later")
 )
 
 // IsRetryable reports whether a client should retry err on the current leader
@@ -80,6 +83,17 @@ type Config struct {
 	// negative SnapshotEntries turns snapshots off.
 	SnapshotEntries int
 	SnapshotBytes   int64
+	// MaxPending caps the requests this leader is working on at once
+	// (queued, waiting on a conflicting hold, or in the log). Beyond it, new
+	// requests get ErrBusy at once instead of joining an ever-longer queue:
+	// in a surge, a quick "try again" beats a timeout after a long wait.
+	// Default 10000 (about a quarter second of queue at full speed, enough to
+	// ride out a snapshot pause); negative = no limit.
+	MaxPending int
+	// MaxWaitersPerKey caps requests waiting on one slot's in-flight hold
+	// (the hottest slot in a surge); the rest get ErrBusy. Default 10000;
+	// negative = no limit.
+	MaxWaitersPerKey int
 }
 
 func (c Config) withDefaults() Config {
@@ -97,6 +111,12 @@ func (c Config) withDefaults() Config {
 	}
 	if c.SnapshotBytes == 0 {
 		c.SnapshotBytes = 128 << 20
+	}
+	if c.MaxPending == 0 {
+		c.MaxPending = 10000
+	}
+	if c.MaxWaitersPerKey == 0 {
+		c.MaxWaitersPerKey = 10000
 	}
 	return c
 }
@@ -128,6 +148,7 @@ type BatchStats struct {
 	LeaseReads        uint64 // ListOpen answered under the lease (no network)
 	ReadIndexReads    uint64 // ListOpen that needed a heartbeat round first
 	Snapshots         uint64 // snapshots this node took and handed to Raft
+	Shed              uint64 // requests answered ErrBusy (admission control)
 }
 
 // Replica is one server of the Raft slot store.
@@ -153,6 +174,9 @@ type Replica struct {
 	fastRejects, fastReplays, waits atomic.Uint64
 	leaseReads, readIndexReads      atomic.Uint64
 	snapshots                       atomic.Uint64
+	shed                            atomic.Uint64
+	active                          atomic.Int64   // requests in Submit right now
+	waiting                         map[string]int // key -> requests waiting on its in-flight hold (under mu)
 	applyErr                        atomic.Pointer[error]
 
 	// applier only: log applied since the last snapshot
@@ -225,6 +249,8 @@ func (r *Replica) observe(op booking.CmdType, path string, start time.Time, res 
 	switch {
 	case err != nil && core.IsNotLeader(err):
 		outcome = "not_leader"
+	case errors.Is(err, ErrBusy):
+		outcome = "busy"
 	case err != nil && IsRetryable(err):
 		outcome = "unknown"
 	case err != nil:
@@ -248,6 +274,7 @@ func New(node *core.Node, fsm *booking.FSM, cfg Config) *Replica {
 		waiters:  make(map[uint64]*request),
 		inflight: make(map[string]*inflight),
 		reqKeys:  make(map[uint64][]string),
+		waiting:  make(map[string]int),
 		// Request IDs must be unique across every leader that ever proposes,
 		// so the top 24 bits are random per process.
 		idPrefix: uint64(rand.New(rand.NewSource(time.Now().UnixNano())).Int63n(1<<24)) << 40,
@@ -271,7 +298,8 @@ func (r *Replica) FSM() *booking.FSM { return r.fsm }
 func (r *Replica) Stats() BatchStats {
 	return BatchStats{Batches: r.batches.Load(), Commands: r.commands.Load(),
 		FastRejects: r.fastRejects.Load(), FastReplays: r.fastReplays.Load(), Waits: r.waits.Load(),
-		LeaseReads: r.leaseReads.Load(), ReadIndexReads: r.readIndexReads.Load(), Snapshots: r.snapshots.Load()}
+		LeaseReads: r.leaseReads.Load(), ReadIndexReads: r.readIndexReads.Load(), Snapshots: r.snapshots.Load(),
+		Shed: r.shed.Load()}
 }
 
 // Stop stops the replica's goroutines (not the node).
@@ -294,6 +322,13 @@ func (r *Replica) Submit(ctx context.Context, cmd booking.Command) (res booking.
 	if s := r.node.Status(); s.Role != core.Leader {
 		return booking.Result{}, &core.NotLeaderError{Leader: s.Leader}
 	}
+	// Admission control: shed new work once the leader is saturated.
+	if n := r.active.Add(1); r.cfg.MaxPending > 0 && n > int64(r.cfg.MaxPending) {
+		r.active.Add(-1)
+		r.shed.Add(1)
+		return booking.Result{}, ErrBusy
+	}
+	defer r.active.Add(-1)
 	cmd.ReqID = r.idPrefix | (r.idSeq.Add(1) & (1<<40 - 1))
 	var keys []string
 	if cmd.Type == booking.CmdHold && !r.cfg.DisableFastPath {
@@ -308,13 +343,31 @@ func (r *Replica) Submit(ctx context.Context, cmd booking.Command) (res booking.
 				break
 			}
 			// A conflicting hold is in flight: wait for it, then decide again.
+			// ks names the key we wait on; too many waiters there = shed.
+			r.mu.Lock()
+			if r.cfg.MaxWaitersPerKey > 0 && r.waiting[ks[0]] >= r.cfg.MaxWaitersPerKey {
+				r.mu.Unlock()
+				r.shed.Add(1)
+				return booking.Result{}, ErrBusy
+			}
+			r.waiting[ks[0]]++
+			r.mu.Unlock()
 			r.waits.Add(1)
+			var werr error
 			select {
 			case <-wait:
 			case <-ctx.Done():
-				return booking.Result{}, ctx.Err()
+				werr = ctx.Err()
 			case <-r.stopC:
-				return booking.Result{}, ErrStopped
+				werr = ErrStopped
+			}
+			r.mu.Lock()
+			if r.waiting[ks[0]]--; r.waiting[ks[0]] <= 0 {
+				delete(r.waiting, ks[0])
+			}
+			r.mu.Unlock()
+			if werr != nil {
+				return booking.Result{}, werr
 			}
 		}
 	}

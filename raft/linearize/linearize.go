@@ -477,6 +477,15 @@ const ReadTail = 2 * time.Second
 
 // OperationsWithTail is Operations with a custom read tail.
 func OperationsWithTail(ops []history.Op, tail time.Duration) []porcupine.Operation {
+	// A shed request had no effect and returned no data: it constrains
+	// nothing, so leave it out.
+	kept := ops[:0:0]
+	for _, o := range ops {
+		if o.Outcome != history.Busy {
+			kept = append(kept, o)
+		}
+	}
+	ops = kept
 	var maxEnd int64
 	type window struct{ start, end int64 }
 	type pk struct{ clinic, slot, patient, key string }

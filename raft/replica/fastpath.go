@@ -17,7 +17,8 @@ type inflight struct {
 // fastPath decides a Hold on the leader without consensus when it can.
 //
 //   - decided=true: res is final (a rejection, or a stored answer for a retry).
-//   - wait!=nil: a conflicting hold is in flight; wait on it, then call again.
+//   - wait!=nil: a conflicting hold is in flight; wait on it, then call again
+//     (keys[0] then names the key being waited on, for admission control).
 //   - otherwise: the hold must go through the log; keys are now registered as
 //     in flight and are released when its batch finishes.
 //
@@ -61,7 +62,7 @@ func (r *Replica) fastPath(cmd booking.Command) (res booking.Result, decided, re
 		// The same request (a client retry) is already in flight: wait for its
 		// answer instead of logging a duplicate.
 		if inf := r.inflight[idemKey]; inf != nil {
-			return booking.Result{}, false, false, inf.changed, nil
+			return booking.Result{}, false, false, inf.changed, []string{idemKey}
 		}
 	}
 	slotKey := "k:" + cmd.Clinic + "/" + cmd.ID
@@ -69,7 +70,7 @@ func (r *Replica) fastPath(cmd booking.Command) (res booking.Result, decided, re
 		// Slot: any in-flight hold will win it (or fail and free it).
 		// Pool: in-flight holds will use up to n doses.
 		if !pc.Pool || inf.n >= int(pc.Available) {
-			return booking.Result{}, false, false, inf.changed, nil
+			return booking.Result{}, false, false, inf.changed, []string{slotKey}
 		}
 	}
 	keys = []string{slotKey}

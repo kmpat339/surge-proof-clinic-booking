@@ -47,10 +47,11 @@ const (
 	BinRetry
 	BinBadRequest
 	BinInternal
+	BinBusy
 )
 
 var binCodes = []string{"", CodeSlotTaken, CodePatientHasHold, CodeNotFound, CodeHoldExpired,
-	CodeNotLeader, CodeRetry, CodeBadRequest, CodeInternal}
+	CodeNotLeader, CodeRetry, CodeBadRequest, CodeInternal, CodeBusy}
 
 // BinCodeName returns the HTTP API error code for a binary code ("" for OK).
 func BinCodeName(c uint8) string {

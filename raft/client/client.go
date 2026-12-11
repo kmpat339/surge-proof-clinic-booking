@@ -40,6 +40,11 @@ var _ slotstore.Store = (*Client)(nil)
 // (e.g. no majority is reachable). The request's outcome is unknown.
 var ErrUnavailable = errors.New("raft client: store unavailable, outcome unknown")
 
+// ErrBusy means the leader shed the request under overload. It was NOT
+// applied. Returned only with Config.NoRetryBusy; otherwise the client backs
+// off and retries until MaxRetryTime.
+var ErrBusy = errors.New("raft client: store overloaded, request not applied")
+
 // Config configures a client.
 type Config struct {
 	// Nodes are the API addresses of the cluster's nodes ("host:port" or a URL).
@@ -56,6 +61,10 @@ type Config struct {
 	// default) uses the binary protocol with every node that offers it and
 	// HTTP otherwise; ProtocolHTTP always uses HTTP/JSON.
 	Protocol string
+	// NoRetryBusy returns ErrBusy at once when the leader sheds a request,
+	// instead of backing off and retrying (load generators use this to count
+	// shed requests; real clients should retry).
+	NoRetryBusy bool
 }
 
 // Protocols for Config.Protocol.
@@ -335,6 +344,13 @@ func (c *Client) do(ctx context.Context, r request) (ambiguous bool, err error) 
 		case aerr == nil && eb.Error == wire.CodeRetry:
 			ambiguous = true // proposed, but the node can't tell whether it committed
 			lastErr = ErrUnavailable
+
+		case aerr == nil && eb.Error == wire.CodeBusy:
+			// Shed by admission control: definitely not applied.
+			if c.cfg.NoRetryBusy {
+				return ambiguous, ErrBusy
+			}
+			lastErr = fmt.Errorf("%w (overloaded)", ErrUnavailable)
 
 		case aerr == nil:
 			return ambiguous, toError(status, eb) // a definite answer

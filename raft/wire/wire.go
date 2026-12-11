@@ -126,7 +126,9 @@ type Status struct {
 	TransferringTo     string `json:"transferring_to,omitempty"`
 	LeaderTransfers    uint64 `json:"leader_transfers"`
 	// BinAddr is where this node serves the binary protocol ("" = off).
-	BinAddr         string `json:"bin_addr,omitempty"`
+	BinAddr string `json:"bin_addr,omitempty"`
+	// Shed counts requests refused by admission control (answered "busy").
+	Shed            uint64 `json:"shed"`
 	StateMachineErr string `json:"state_machine_error,omitempty"`
 }
 
@@ -139,6 +141,7 @@ const (
 	CodeNotLeader      = "not_leader" // retry on Leader / LeaderAddr
 	CodeRetry          = "retry"      // outcome unknown; retry with the same idempotency key
 	CodeBadRequest     = "bad_request"
+	CodeBusy           = "busy" // leader shedding load: NOT applied; retry after a pause
 	CodeInternal       = "internal"
 )
 
@@ -165,6 +168,8 @@ func HTTPStatus(code string) int {
 		return http.StatusServiceUnavailable // 503
 	case CodeBadRequest:
 		return http.StatusBadRequest // 400
+	case CodeBusy:
+		return http.StatusTooManyRequests // 429
 	}
 	return http.StatusInternalServerError
 }

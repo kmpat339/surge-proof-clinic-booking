@@ -35,6 +35,9 @@ const (
 	HoldExpired    = "hold_expired"
 	Unknown        = "unknown"
 	Error          = "error"
+	// Busy: the store shed the request under overload. It definitely had no
+	// effect, so checkers may drop it from the history.
+	Busy = "busy"
 )
 
 // Op is one client operation.

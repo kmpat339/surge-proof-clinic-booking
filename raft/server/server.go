@@ -244,7 +244,7 @@ func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
 		InflightWaits: bs.Waits, LeaseReads: bs.LeaseReads, ReadIndexReads: bs.ReadIndexReads,
 		SnapshotIndex: st.SnapshotIndex, SnapshotsSent: st.SnapshotsSent, SnapshotsInstalled: st.SnapshotsInstalled,
 		SnapshotsTaken: bs.Snapshots, TransferringTo: st.TransferringTo, LeaderTransfers: st.LeaderTransfers,
-		BinAddr: s.BinAddr,
+		BinAddr: s.BinAddr, Shed: bs.Shed,
 	}
 	if s.Drops != nil {
 		out.TransportDrops = s.Drops()
@@ -293,6 +293,8 @@ func (s *Server) errorBody(err error) wire.ErrorBody {
 		body.Error = wire.CodeNotFound
 	case errors.Is(err, slotstore.ErrHoldExpired):
 		body.Error = wire.CodeHoldExpired
+	case errors.Is(err, replica.ErrBusy):
+		body.Error = wire.CodeBusy
 	case errors.As(err, &nl):
 		body.Error, body.Leader, body.LeaderAddr = wire.CodeNotLeader, nl.Leader, s.apiAddrs[nl.Leader]
 	case replica.IsRetryable(err), errors.Is(err, context.Canceled):

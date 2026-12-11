@@ -122,3 +122,16 @@ func TestVisualize(t *testing.T) {
 		t.Fatalf("visualization not written: %v", err)
 	}
 }
+
+// Requests the store shed ("busy") had no effect and are left out.
+func TestBusyOpsAreDropped(t *testing.T) {
+	ops := []history.Op{
+		{Client: 1, Op: history.OpHold, Clinic: "c", Slot: "s", Patient: "a", Key: "k1", Start: 1, End: 2, Outcome: history.Busy},
+		{Client: 2, Op: history.OpHold, Clinic: "c", Slot: "s", Patient: "b", Key: "k2", Start: 3, End: 4, Outcome: history.OK},
+	}
+	for _, o := range Operations(ops) {
+		if in, ok := o.Input.(input); ok && in.Patient == "a" {
+			t.Fatal("busy op was kept")
+		}
+	}
+}

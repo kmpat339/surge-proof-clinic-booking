@@ -93,6 +93,7 @@ func (s *Server) registry() *metrics.Registry {
 			bs := s.rep.Stats()
 			return map[string]float64{"lease": float64(bs.LeaseReads), "read_index": float64(bs.ReadIndexReads)}
 		}),
+		metrics.CounterFunc("raft_store_shed_total", "Requests refused by admission control (answered busy, not applied).", func() float64 { return float64(s.rep.Stats().Shed) }),
 		metrics.CounterFunc("raft_store_batches_total", "Log entries this node proposed while leader.", func() float64 { return float64(s.rep.Stats().Batches) }),
 		metrics.GaugeFunc("go_goroutines", "Number of goroutines.", func() float64 { return float64(runtime.NumGoroutine()) }),
 		metrics.GaugeFunc("go_memstats_heap_alloc_bytes", "Heap bytes in use.", func() float64 {

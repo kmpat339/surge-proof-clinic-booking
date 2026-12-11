@@ -45,7 +45,9 @@ func NewRaftTarget(nodes []string) (*RaftTarget, error) {
 // NewRaftTargetProtocol is NewRaftTarget with a choice of wire protocol
 // (client.ProtocolAuto = binary where offered, client.ProtocolHTTP).
 func NewRaftTargetProtocol(nodes []string, protocol string) (*RaftTarget, error) {
-	c, err := client.New(client.Config{Nodes: nodes, Protocol: protocol})
+	// Shed requests come back as "busy" instead of being retried inside the
+	// client, so the report shows how much the leader shed.
+	c, err := client.New(client.Config{Nodes: nodes, Protocol: protocol, NoRetryBusy: true})
 	if err != nil {
 		return nil, err
 	}

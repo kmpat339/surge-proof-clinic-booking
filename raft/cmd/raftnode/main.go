@@ -57,6 +57,7 @@ func run(log *slog.Logger) error {
 		election   = flag.Duration("election-timeout", envDur("ELECTION_TIMEOUT", 500*time.Millisecond), "minimum election timeout; a crashed leader is replaced after 1-2x this [ELECTION_TIMEOUT]")
 		preferred  = flag.String("preferred-leader", env("PREFERRED_LEADER", ""), "node that should lead when healthy, e.g. the one next to most clients [PREFERRED_LEADER]")
 		fastPath   = flag.Bool("fast-path", envBool("FAST_PATH", true), "answer losing holds and retries without consensus [FAST_PATH]")
+		maxPending = flag.Int("max-pending", envInt("MAX_PENDING", 0), "admission control: max requests in progress on the leader before answering busy (0 = default 10000, -1 = no limit) [MAX_PENDING]")
 		maxBatch   = flag.Int("max-batch", envInt("MAX_BATCH", 0), "max commands per log entry (0 = default) [MAX_BATCH]")
 		inflight   = flag.Int("max-inflight-batches", envInt("MAX_INFLIGHT_BATCHES", 0), "max proposed-but-unapplied entries (0 = default) [MAX_INFLIGHT_BATCHES]")
 		preVote    = flag.Bool("prevote", envBool("PREVOTE", true), "Pre-Vote elections [PREVOTE]")
@@ -109,7 +110,7 @@ func run(log *slog.Logger) error {
 		return fmt.Errorf("start node: %w", err)
 	}
 	rep := replica.New(node, booking.NewFSM(), replica.Config{
-		MaxBatch: *maxBatch, MaxInflightBatches: *inflight, DisableFastPath: !*fastPath,
+		MaxBatch: *maxBatch, MaxInflightBatches: *inflight, DisableFastPath: !*fastPath, MaxPending: *maxPending,
 		SnapshotEntries: *snapEvery, SnapshotBytes: int64(*snapMB) << 20,
 	})
 

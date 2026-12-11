@@ -429,3 +429,80 @@ func TestTimestampsNeverGoBackwards(t *testing.T) {
 		t.Fatalf("hold expiry %v used the backwards clock (want %v)", res.Hold.ExpiresAt, t1.Add(slotstore.HoldDuration))
 	}
 }
+
+// Admission control under a surge on one slot: with a cap on waiters, the
+// excess is answered ErrBusy at once. Exactly one patient wins, every other
+// answer is "slot taken" or "busy", and busy requests leave no trace: the
+// slot's single hold belongs to the winner, and no busy patient holds anything.
+func TestAdmissionControlShedsExcessOnHotSlot(t *testing.T) {
+	c := newCluster(t, Config{MaxWaitersPerKey: 5, MaxPending: 200})
+	l := c.leader(3 * time.Second)
+	if _, err := l.Submit(context.Background(), seedSlot("c1", "10:30")); err != nil {
+		t.Fatal(err)
+	}
+	waitLease(t, l)
+	const patients = 2000
+	var wins, taken, busy atomic.Int64
+	var winner atomic.Value
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < patients; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			p := fmt.Sprintf("p%d", i)
+			res, err := l.Submit(context.Background(), holdCmd("c1", "10:30", p, "k"))
+			switch {
+			case errors.Is(err, ErrBusy):
+				busy.Add(1)
+			case err != nil:
+				t.Error(err)
+			case res.Code == booking.OK:
+				wins.Add(1)
+				winner.Store(p)
+			case res.Code == booking.CodeSlotTaken:
+				taken.Add(1)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if wins.Load() != 1 || wins.Load()+taken.Load()+busy.Load() != patients {
+		t.Fatalf("wins=%d taken=%d busy=%d", wins.Load(), taken.Load(), busy.Load())
+	}
+	if busy.Load() == 0 {
+		t.Fatal("nothing was shed although 2000 requests raced with a cap of 5 waiters")
+	}
+	if l.Stats().Shed != uint64(busy.Load()) {
+		t.Fatalf("shed counter %d, busy answers %d", l.Stats().Shed, busy.Load())
+	}
+	d := c.converge(3 * time.Second)
+	if len(d.Slots) != 1 || d.Slots[0].HeldBy != winner.Load() || d.ActiveHolds != 1 {
+		t.Fatalf("state after the surge: %+v (winner %v)", d, winner.Load())
+	}
+	t.Logf("%d requests: 1 win, %d slot_taken, %d busy (shed)", patients, taken.Load(), busy.Load())
+}
+
+// A shed request is safe to retry: it was never applied, so a retry with the
+// same key behaves like a first attempt.
+func TestBusyRetryIsFirstAttempt(t *testing.T) {
+	c := newCluster(t, Config{MaxPending: -1})
+	l := c.leader(3 * time.Second)
+	if _, err := l.Submit(context.Background(), seedSlot("c1", "a")); err != nil {
+		t.Fatal(err)
+	}
+	l.cfg.MaxPending = 1
+	l.active.Add(1) // pretend the leader is already full
+	if _, err := l.Submit(context.Background(), holdCmd("c1", "a", "alice", "k")); !errors.Is(err, ErrBusy) {
+		t.Fatalf("want ErrBusy, got %v", err)
+	}
+	l.active.Add(-1)
+	res, err := l.Submit(context.Background(), holdCmd("c1", "a", "alice", "k"))
+	if err != nil || res.Code != booking.OK {
+		t.Fatalf("retry after busy: %+v %v", res, err)
+	}
+	if c.converge(3*time.Second).Stats.Replays != 0 {
+		t.Fatal("the busy attempt left an idempotency record")
+	}
+}
