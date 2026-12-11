@@ -12,7 +12,9 @@ $TF = Join-Path $Root "raft\deploy\terraform"
 $Region = if ($env:AWS_REGION) { $env:AWS_REGION } else { "us-east-1" }
 $ecr = terraform "-chdir=$TF" output -json ecr | ConvertFrom-Json
 $registry = $ecr.'raft-node'.Split("/")[0]
-aws ecr get-login-password --region $Region | docker login --username AWS --password-stdin $registry
+# Through cmd: a PowerShell 5 pipe re-encodes the password and ECR answers
+# "400 Bad Request".
+cmd /c "aws ecr get-login-password --region $Region | docker login --username AWS --password-stdin $registry"
 if ($LASTEXITCODE -ne 0) { throw "docker login to ECR failed" }
 
 function Build([string]$Dockerfile, [string]$Image) {
