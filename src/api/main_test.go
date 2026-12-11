@@ -110,3 +110,54 @@ func TestEnvInt(t *testing.T) {
 		t.Errorf("bad value: got %d, want the default 3", got)
 	}
 }
+
+// A retried hold: same 201 body for the client (no "replayed" field), counted as
+// "duplicate" in /metrics, and both log lines carry request id, patient and outcome.
+func TestRetryIsDuplicateAndLogged(t *testing.T) {
+	var logs bytes.Buffer
+	s := &server{store: memstore.New(slotstore.DemoSlots(1, 2))}
+	ts := httptest.NewServer(newRouter(s, slog.New(slog.NewJSONHandler(&logs, nil))))
+	t.Cleanup(ts.Close)
+
+	slot := map[string]string{"clinic_id": "clinic-1", "slot_id": "2026-12-14T09:00", "patient_id": "p1"}
+	first := post(t, ts.URL+"/holds", "dup-key", slot)
+	retry := post(t, ts.URL+"/holds", "dup-key", slot)
+	b1, _ := io.ReadAll(first.Body)
+	b2, _ := io.ReadAll(retry.Body)
+	if first.StatusCode != 201 || retry.StatusCode != 201 || string(b1) != string(b2) {
+		t.Fatalf("retry should get the same 201 body: %d %s / %d %s", first.StatusCode, b1, retry.StatusCode, b2)
+	}
+	if strings.Contains(strings.ToLower(string(b2)), "replayed") {
+		t.Errorf("Replayed must not be sent to clients: %s", b2)
+	}
+	if id := retry.Header.Get("X-Request-Id"); len(id) != 16 || id == first.Header.Get("X-Request-Id") {
+		t.Errorf("each response needs its own 16-character X-Request-Id, got %q and %q", first.Header.Get("X-Request-Id"), id)
+	}
+
+	resp, _ := http.Get(ts.URL + "/metrics")
+	m, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(m), `booking_operations_total{op="hold",outcome="duplicate"}`) {
+		t.Error("/metrics should count the retry as outcome=duplicate")
+	}
+
+	// one JSON line per request; the second hold's line must say duplicate
+	var lines []map[string]any
+	for _, l := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		var m map[string]any
+		if json.Unmarshal([]byte(l), &m) == nil && m["msg"] == "request" {
+			lines = append(lines, m)
+		}
+	}
+	if len(lines) < 2 {
+		t.Fatalf("expected 2 request log lines, got %d: %s", len(lines), logs.String())
+	}
+	want := map[string]any{"patient_id": "p1", "outcome": "duplicate", "idempotency_key": "dup-key", "slot_id": "2026-12-14T09:00"}
+	for k, v := range want {
+		if lines[1][k] != v {
+			t.Errorf("log line field %s = %v, want %v", k, lines[1][k], v)
+		}
+	}
+	if lines[0]["outcome"] != "held" || len(lines[1]["request_id"].(string)) != 16 {
+		t.Errorf("first line outcome %v (want held), request_id %v", lines[0]["outcome"], lines[1]["request_id"])
+	}
+}

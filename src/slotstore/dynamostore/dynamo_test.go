@@ -129,6 +129,9 @@ func TestHoldRetrySameKey(t *testing.T) {
 	if err != nil || !retry.ExpiresAt.Equal(first.ExpiresAt) {
 		t.Fatalf("retry: expected the original receipt %+v (same expiry), got %+v, %v", first, retry, err)
 	}
+	if first.Replayed || !retry.Replayed {
+		t.Fatalf("Replayed: first hold should be false, retry true; got %v and %v", first.Replayed, retry.Replayed)
+	}
 	if _, err := st.Hold(ctx, "clinic-1", slotID, "p2", "key-A"); !errors.Is(err, slotstore.ErrSlotTaken) {
 		t.Fatalf("other patient with same key: expected ErrSlotTaken, got %v", err)
 	}
@@ -258,8 +261,8 @@ func TestHoldRetryAfterConfirm(t *testing.T) {
 		t.Fatal(err)
 	}
 	retry, err := st.Hold(ctx, "clinic-1", slotID, "p1", "key-A")
-	if err != nil || !retry.ExpiresAt.Equal(first.ExpiresAt) {
-		t.Fatalf("retry after confirm: expected the original receipt, got %+v, %v", retry, err)
+	if err != nil || !retry.ExpiresAt.Equal(first.ExpiresAt) || !retry.Replayed {
+		t.Fatalf("retry after confirm: expected the original receipt marked Replayed, got %+v, %v", retry, err)
 	}
 	if open, _ := st.ListOpen(ctx, "clinic-1", "covid-vaccine"); len(open) != 0 {
 		t.Fatalf("slot must stay booked, got %+v", open)
@@ -310,5 +313,21 @@ func TestNaiveHoldSeesTakenSlot(t *testing.T) {
 	}
 	if _, err := st.NaiveHold(ctx, "clinic-1", "nope", "p2", "k2"); !errors.Is(err, slotstore.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+}
+
+// A retry after the patient's own hold expired really holds the slot again
+// (the conditional write succeeds), so it is not marked Replayed.
+func TestRetryAfterOwnHoldExpiredIsNotReplay(t *testing.T) {
+	expired := openSlot()
+	expired["status"] = str("held")
+	expired["held_by"] = str("p1")
+	expired["hold_key"] = str("key-A")
+	expired["hold_until"] = millis(time.Now().Add(-time.Second))
+	st := newTestStore(t, expired)
+
+	h, err := st.Hold(context.Background(), "clinic-1", slotID, "p1", "key-A")
+	if err != nil || h.Replayed || !h.ExpiresAt.After(time.Now()) {
+		t.Fatalf("expected a fresh hold (not a replay), got %+v, %v", h, err)
 	}
 }

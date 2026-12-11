@@ -105,7 +105,7 @@ func TestExpiredHoldIsAvailable(t *testing.T) {
 
 // Retrying Hold with the same key returns the original receipt (no timer reset);
 // a new key, or another patient with the same key, is rejected.
-func TestHoldIdempotencyKey(t *testing.T) {
+func TestHoldRetrySameKey(t *testing.T) {
 	st := New(oneSlot)
 	ctx := context.Background()
 	slot := oneSlot[0].SlotID
@@ -118,6 +118,9 @@ func TestHoldIdempotencyKey(t *testing.T) {
 	retry, err := st.Hold(ctx, "clinic-1", slot, "patient-1", "key-A")
 	if err != nil || retry.PatientID != "patient-1" || !retry.ExpiresAt.Equal(first.ExpiresAt) {
 		t.Fatalf("retry: expected the original receipt %+v (same expiry), got %+v, %v", first, retry, err)
+	}
+	if first.Replayed || !retry.Replayed {
+		t.Fatalf("Replayed: first hold should be false, retry true; got %v and %v", first.Replayed, retry.Replayed)
 	}
 	if _, err := st.Hold(ctx, "clinic-1", slot, "patient-1", "key-B"); !errors.Is(err, slotstore.ErrSlotTaken) {
 		t.Fatalf("same patient, new key: expected ErrSlotTaken, got %v", err)
@@ -217,10 +220,25 @@ func TestHoldRetryAfterConfirm(t *testing.T) {
 		t.Fatal(err)
 	}
 	retry, err := st.Hold(ctx, "clinic-1", slot, "patient-1", "key-A")
-	if err != nil || !retry.ExpiresAt.Equal(first.ExpiresAt) {
-		t.Fatalf("retry after confirm: expected the original receipt, got %+v, %v", retry, err)
+	if err != nil || !retry.ExpiresAt.Equal(first.ExpiresAt) || !retry.Replayed {
+		t.Fatalf("retry after confirm: expected the original receipt marked Replayed, got %+v, %v", retry, err)
 	}
 	if open, _ := st.ListOpen(ctx, "clinic-1", "covid-vaccine"); len(open) != 0 {
 		t.Fatalf("slot must stay booked, got %+v", open)
+	}
+}
+
+// A retry that arrives after the patient's own hold expired really holds the
+// slot again (a new write), so it is not marked Replayed.
+func TestRetryAfterOwnHoldExpiredIsNotReplay(t *testing.T) {
+	st := New(oneSlot)
+	ctx := context.Background()
+	slot := oneSlot[0].SlotID
+
+	st.Hold(ctx, "clinic-1", slot, "patient-1", "key-A")
+	st.slots[key("clinic-1", slot)].HoldUntil = time.Now().Add(-time.Second) // make the hold run out
+	h, err := st.Hold(ctx, "clinic-1", slot, "patient-1", "key-A")
+	if err != nil || h.Replayed || !h.ExpiresAt.After(time.Now()) {
+		t.Fatalf("expected a fresh hold (not a replay), got %+v, %v", h, err)
 	}
 }

@@ -38,6 +38,10 @@ type Hold struct {
 	SlotID    string
 	PatientID string
 	ExpiresAt time.Time
+	// Replayed is true when Hold answered a retry (same patient, same
+	// idempotency key) with the original receipt and wrote nothing. Only the
+	// server's metrics and logs use it; it is never sent to clients.
+	Replayed bool
 }
 
 // Errors every store returns, so callers can check them with errors.Is

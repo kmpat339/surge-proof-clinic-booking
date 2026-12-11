@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -191,9 +193,14 @@ func (s *server) hold(c *gin.Context) {
 	}
 	c.Set("clinic_id", req.ClinicID) // picked up by the request log line
 	c.Set("slot_id", req.SlotID)
+	c.Set("patient_id", req.PatientID)
 
 	h, err := s.store.Hold(c.Request.Context(), req.ClinicID, req.SlotID, req.PatientID, key)
-	recordOp("hold", "held", err)
+	ok := "held"
+	if err == nil && h.Replayed {
+		ok = "duplicate" // a retry the store recognized; nothing new was held
+	}
+	c.Set("outcome", recordOp("hold", ok, err))
 	if err != nil {
 		writeErr(c, err)
 		return
@@ -210,7 +217,7 @@ func (s *server) confirm(c *gin.Context) {
 		return
 	}
 	err := s.store.Confirm(c.Request.Context(), h)
-	recordOp("confirm", "booked", err)
+	c.Set("outcome", recordOp("confirm", "booked", err)) // a repeated confirm also counts as booked
 	if err != nil {
 		writeErr(c, err)
 		return
@@ -226,7 +233,7 @@ func (s *server) release(c *gin.Context) {
 		return
 	}
 	err := s.store.Release(c.Request.Context(), h)
-	recordOp("release", "released", err)
+	c.Set("outcome", recordOp("release", "released", err))
 	if err != nil {
 		writeErr(c, err)
 		return
@@ -244,6 +251,7 @@ func bindHold(c *gin.Context) (slotstore.Hold, bool) {
 	}
 	c.Set("clinic_id", b.ClinicID)
 	c.Set("slot_id", b.SlotID)
+	c.Set("patient_id", b.PatientID)
 	return slotstore.Hold{ClinicID: b.ClinicID, SlotID: b.SlotID, PatientID: b.PatientID, ExpiresAt: b.ExpiresAt}, true
 }
 
@@ -266,23 +274,38 @@ func writeErr(c *gin.Context, err error) {
 }
 
 // requestLog is middleware that writes one JSON line per request after the
-// handler runs: method, path, status, latency, and clinic/slot if the handler set them.
+// handler runs: request id, method, path, status, latency, and the clinic,
+// slot, patient, idempotency key and outcome when the handler set them.
+// The request id is also sent back in the X-Request-Id header, so a client's
+// error can be matched to this line in CloudWatch.
 func requestLog(logger *slog.Logger) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
-		c.Next() // run the handler first, then log its result
+		id := newRequestID()
+		c.Header("X-Request-Id", id) // set before the handler writes the response
+		c.Next()                     // run the handler first, then log its result
 
 		logger.Info("request",
+			"request_id", id,
 			"method", c.Request.Method,
 			"path", c.FullPath(), // route pattern, e.g. /clinics/:clinic/slots
 			"status", c.Writer.Status(),
 			"latency_ms", float64(time.Since(start).Microseconds())/1000,
 			"clinic_id", c.GetString("clinic_id"),
 			"slot_id", c.GetString("slot_id"),
+			"patient_id", c.GetString("patient_id"),
 			"idempotency_key", c.GetHeader("Idempotency-Key"),
+			"outcome", c.GetString("outcome"), // held, duplicate, slot_taken, booked, ... (empty for list/health)
 			"error", c.Errors.String(),
 		)
 	}
+}
+
+// newRequestID returns 16 random hex characters, e.g. "9f2c41d0a7b3e655".
+func newRequestID() string {
+	b := make([]byte, 8)
+	rand.Read(b) // crypto/rand: never fails on supported systems
+	return hex.EncodeToString(b)
 }
 
 // envInt reads a positive whole number from the environment, or returns def.

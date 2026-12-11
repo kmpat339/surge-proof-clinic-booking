@@ -58,9 +58,12 @@ func metrics() gin.HandlerFunc {
 }
 
 // recordOp counts one hold/confirm/release. ok is the outcome when err is nil
-// ("held", "booked" or "released").
-func recordOp(op, ok string, err error) {
-	bookingOps.WithLabelValues(op, outcome(ok, err)).Inc()
+// ("held", "duplicate", "booked" or "released").
+// Output: the outcome name, so the request log line can show it too.
+func recordOp(op, ok string, err error) string {
+	o := outcome(ok, err)
+	bookingOps.WithLabelValues(op, o).Inc()
+	return o
 }
 
 // outcome names a store result the same way for every store, like writeErr does.

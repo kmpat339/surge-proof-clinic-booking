@@ -110,7 +110,7 @@ func (s *Store) Hold(ctx context.Context, clinicID, slotID, patientID, idempoten
 			st := getS(old, "status")
 			mine := idempotencyKey != "" && getS(old, "held_by") == patientID && getS(old, "hold_key") == idempotencyKey
 			if mine && (st == string(slotstore.StatusBooked) || (st == string(slotstore.StatusHeld) && now.Before(exp))) {
-				return slotstore.Hold{ClinicID: clinicID, SlotID: slotID, PatientID: patientID, ExpiresAt: exp}, nil
+				return slotstore.Hold{ClinicID: clinicID, SlotID: slotID, PatientID: patientID, ExpiresAt: exp, Replayed: true}, nil
 			}
 			return slotstore.Hold{}, slotstore.ErrSlotTaken
 		}
