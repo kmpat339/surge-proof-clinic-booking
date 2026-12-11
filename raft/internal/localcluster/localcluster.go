@@ -5,6 +5,8 @@
 package localcluster
 
 import (
+	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -179,7 +181,9 @@ func (c *Cluster) Leader(timeout time.Duration) string {
 	for time.Now().Before(deadline) {
 		c.mu.Lock()
 		for id, n := range c.nodes {
-			if s := n.rep.Node().Status(); s.Role == core.Leader && s.LeaseValid(time.Now()) {
+			// A working leader: it has committed in its term. It normally also
+			// holds a lease, except after a leadership transfer that timed out.
+			if s := n.rep.Node().Status(); s.Role == core.Leader && s.CommittedInTerm {
 				c.mu.Unlock()
 				return id
 			}
@@ -250,3 +254,10 @@ type admin struct {
 func (a *admin) Crash()           { a.c.Kill(a.id) }
 func (a *admin) Isolate([]string) { a.c.Net.Isolate(a.id) }
 func (a *admin) Heal()            { a.c.Net.Heal() }
+func (a *admin) Transfer(ctx context.Context, to string) error {
+	r := a.c.Replica(a.id)
+	if r == nil {
+		return fmt.Errorf("%s is down", a.id)
+	}
+	return r.Node().TransferLeadership(ctx, to)
+}

@@ -18,6 +18,7 @@ import (
 
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/booking"
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/client"
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/core"
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/history"
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/internal/localcluster"
 	"github.com/kmpat339/surge-proof-clinic-booking/raft/wire"
@@ -288,7 +289,7 @@ func injectFaults(lc *localcluster.Cluster, seed int64, d time.Duration) []strin
 	for time.Now().Before(end) {
 		time.Sleep(time.Duration(100+rng.Intn(200)) * time.Millisecond)
 		id := lc.IDs[rng.Intn(len(lc.IDs))]
-		switch rng.Intn(6) {
+		switch rng.Intn(7) {
 		case 0:
 			if len(down) == 0 {
 				lc.Kill(id)
@@ -315,6 +316,19 @@ func injectFaults(lc *localcluster.Cluster, seed int64, d time.Duration) []strin
 			mx := time.Duration(rng.Intn(11)) * time.Millisecond
 			lc.Net.SetDelay(0, mx)
 			log = append(log, fmt.Sprintf("delay 0-%v", mx))
+		case 6:
+			// A planned handover in the middle of the traffic. The old leader
+			// gives up its lease first; the history checks prove no read or
+			// fast-path answer slipped through on a stale lease.
+			for _, n := range lc.IDs {
+				if r := lc.Replica(n); r != nil && r.Node().Status().Role == core.Leader {
+					ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+					err := r.Node().TransferLeadership(ctx, id)
+					cancel()
+					log = append(log, fmt.Sprintf("transfer %s->%s (%v)", n, id, err))
+					break
+				}
+			}
 		}
 	}
 	return log

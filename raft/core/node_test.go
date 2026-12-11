@@ -21,9 +21,10 @@ const (
 // testOpts turns on snapshots in the test cluster. The test state machine's
 // state is simply every entry it has applied, so a snapshot is that list.
 type testOpts struct {
-	snapEvery    int   // compact after this many applied entries (0 = never)
-	snapKeep     int   // Config.SnapshotKeep
-	segmentBytes int64 // Config.SegmentBytes
+	snapEvery    int    // compact after this many applied entries (0 = never)
+	snapKeep     int    // Config.SnapshotKeep
+	segmentBytes int64  // Config.SegmentBytes
+	preferred    string // Config.PreferredLeader
 }
 
 type testCluster struct {
@@ -72,6 +73,7 @@ func (c *testCluster) start(id string) {
 		ID: id, Peers: c.ids, DataDir: filepath.Join(c.dir, id),
 		HeartbeatInterval: testHeartbeat, ElectionTimeout: testElection,
 		SnapshotKeep: c.opts.snapKeep, SegmentBytes: c.opts.segmentBytes,
+		PreferredLeader: c.opts.preferred,
 	}, c.net.Transport(id))
 	if err != nil {
 		c.t.Fatal(err)
@@ -754,3 +756,176 @@ var (
 	chaosSeedStart int64 = 100
 	chaosSeeds     int64 = 3
 )
+
+// Leadership transfer moves leadership to the chosen node much faster than an
+// election timeout, keeps every committed entry, and the old leader drops its
+// lease before the new leader can exist.
+func TestLeadershipTransfer(t *testing.T) {
+	c := newCluster(t, 3, 11)
+	old := c.waitLeader(3 * time.Second)
+	for i := 0; i < 20; i++ {
+		if _, err := c.commit([]byte(fmt.Sprintf("before-%d", i)), 3*time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var target string
+	for _, id := range c.ids {
+		if id != old {
+			target = id
+			break
+		}
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*testElection)
+	defer cancel()
+	if err := c.node(old).TransferLeadership(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	if s := c.node(old).Status(); s.LeaseValid(time.Now()) {
+		t.Fatal("old leader still claims a lease after handing over")
+	}
+	if got := c.waitLeader(time.Second); got != target {
+		t.Fatalf("leader is %s, want %s", got, target)
+	}
+	took := time.Since(start)
+	if took >= testElection {
+		t.Fatalf("transfer took %v; an election timeout is %v", took, testElection)
+	}
+	idx, err := c.commit([]byte("after"), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.waitApplied(idx, 3*time.Second, c.ids...)
+	c.checkLogs()
+	t.Logf("transfer %s -> %s took %v", old, target, took.Round(time.Microsecond))
+}
+
+// A follower that missed entries is brought up to date before it is told
+// to campaign, so it wins (an out-of-date node could not get votes).
+func TestTransferToLaggingFollower(t *testing.T) {
+	c := newCluster(t, 3, 12)
+	leader := c.waitLeader(3 * time.Second)
+	var lagging string
+	for _, id := range c.ids {
+		if id != leader {
+			lagging = id
+			break
+		}
+	}
+	c.stop(lagging)
+	for i := 0; i < 50; i++ {
+		if _, err := c.commit([]byte(fmt.Sprintf("e%d", i)), 3*time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.start(lagging)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := c.node(leader).TransferLeadership(ctx, lagging); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.waitLeader(time.Second); got != lagging {
+		t.Fatalf("leader is %s, want %s", got, lagging)
+	}
+	idx, err := c.commit([]byte("after"), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.waitApplied(idx, 3*time.Second, c.ids...)
+	c.checkLogs()
+}
+
+// If the target is down and behind, it is never told to campaign: the
+// transfer gives up after an election timeout, and the leader keeps its lease.
+func TestTransferToDeadNodeTimesOut(t *testing.T) {
+	c := newCluster(t, 3, 13)
+	leader := c.waitLeader(3 * time.Second)
+	var dead string
+	for _, id := range c.ids {
+		if id != leader {
+			dead = id
+			break
+		}
+	}
+	c.stop(dead)
+	if _, err := c.commit([]byte("dead-node-misses-this"), 3*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*testElection)
+	defer cancel()
+	if err := c.node(leader).TransferLeadership(ctx, dead); err == nil {
+		t.Fatal("transfer to a stopped node reported success")
+	}
+	if _, err := c.commit([]byte("after-failed-transfer"), 3*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * testHeartbeat)
+	if s := c.node(leader).Status(); s.Role != Leader || !s.LeaseValid(time.Now()) {
+		t.Fatalf("leader lost its lease although no transfer election could start: %+v", s)
+	}
+}
+
+// Once MsgTimeoutNow has gone out, a transfer election may start at any
+// time, so a leader whose transfer then times out must never trust its lease
+// again in that term. (Here the target is cut off and never gets it.)
+func TestTransferAfterTimeoutNowDropsLeaseForTheTerm(t *testing.T) {
+	c := newCluster(t, 3, 15)
+	leader := c.waitLeader(3 * time.Second)
+	var target string
+	for _, id := range c.ids {
+		if id != leader {
+			target = id
+			break
+		}
+	}
+	time.Sleep(3 * testHeartbeat) // target is caught up, so TimeoutNow goes out at once
+	c.net.Isolate(target)
+	term := c.node(leader).Status().Term
+	ctx, cancel := context.WithTimeout(context.Background(), 2*testElection)
+	defer cancel()
+	if err := c.node(leader).TransferLeadership(ctx, target); err == nil {
+		t.Fatal("transfer to an isolated node reported success")
+	}
+	time.Sleep(3 * testHeartbeat)
+	if s := c.node(leader).Status(); s.Role == Leader && s.Term == term && s.LeaseValid(time.Now()) {
+		t.Fatal("leader trusted its lease again in the term of a transfer election")
+	}
+	c.net.Heal()
+	if _, err := c.commit([]byte("still-works"), 3*time.Second); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// With a preferred leader, leadership settles on it, moves away when it
+// crashes, and comes back once it has recovered and caught up.
+func TestPreferredLeader(t *testing.T) {
+	c := newClusterOpts(t, 3, 14, testOpts{preferred: "n2"})
+	deadline := time.Now().Add(5 * time.Second)
+	for c.waitLeader(3*time.Second) != "n2" {
+		if time.Now().After(deadline) {
+			t.Fatal("leadership never moved to the preferred node")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	c.stop("n2")
+	if got := c.waitLeader(3 * time.Second); got == "n2" {
+		t.Fatal("stopped node still leader")
+	}
+	if _, err := c.commit([]byte("while-n2-down"), 3*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	c.start("n2")
+	deadline = time.Now().Add(5 * time.Second)
+	for c.waitLeader(3*time.Second) != "n2" {
+		if time.Now().After(deadline) {
+			t.Fatal("leadership did not return to the preferred node")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	idx, err := c.commit([]byte("after"), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.waitApplied(idx, 3*time.Second, c.ids...)
+	c.checkLogs()
+}

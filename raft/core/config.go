@@ -41,6 +41,12 @@ type Config struct {
 	// instead of a whole snapshot.
 	SnapshotKeep int
 
+	// PreferredLeader, if set, is the node that should lead when it is healthy
+	// and caught up (e.g. the one in the same availability zone as most
+	// clients). Another leader hands leadership to it with a transfer, which
+	// costs no election timeout. Empty = no preference.
+	PreferredLeader string
+
 	// Logf, if set, receives debug logs (role changes, elections).
 	Logf func(format string, args ...any)
 

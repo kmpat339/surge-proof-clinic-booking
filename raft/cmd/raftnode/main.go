@@ -50,8 +50,9 @@ func run(log *slog.Logger) error {
 		apiListen  = flag.String("api-listen", env("API_LISTEN", ":7000"), "address for the client API [API_LISTEN]")
 		dataDir    = flag.String("data", env("DATA_DIR", "./raft-data"), "directory for the write-ahead log [DATA_DIR]")
 		fsync      = flag.Bool("fsync", envBool("FSYNC", true), "fsync the WAL; never turn off in a real run [FSYNC]")
-		heartbeat  = flag.Duration("heartbeat", envDur("HEARTBEAT", 100*time.Millisecond), "leader heartbeat interval [HEARTBEAT]")
-		election   = flag.Duration("election-timeout", envDur("ELECTION_TIMEOUT", time.Second), "minimum election timeout [ELECTION_TIMEOUT]")
+		heartbeat  = flag.Duration("heartbeat", envDur("HEARTBEAT", 50*time.Millisecond), "leader heartbeat interval [HEARTBEAT]")
+		election   = flag.Duration("election-timeout", envDur("ELECTION_TIMEOUT", 500*time.Millisecond), "minimum election timeout; a crashed leader is replaced after 1-2x this [ELECTION_TIMEOUT]")
+		preferred  = flag.String("preferred-leader", env("PREFERRED_LEADER", ""), "node that should lead when healthy, e.g. the one next to most clients [PREFERRED_LEADER]")
 		fastPath   = flag.Bool("fast-path", envBool("FAST_PATH", true), "answer losing holds and retries without consensus [FAST_PATH]")
 		maxBatch   = flag.Int("max-batch", envInt("MAX_BATCH", 0), "max commands per log entry (0 = default) [MAX_BATCH]")
 		inflight   = flag.Int("max-inflight-batches", envInt("MAX_INFLIGHT_BATCHES", 0), "max proposed-but-unapplied entries (0 = default) [MAX_INFLIGHT_BATCHES]")
@@ -94,8 +95,8 @@ func run(log *slog.Logger) error {
 		ID: *id, Peers: wire.PeerIDs(rp), DataDir: *dataDir, Fsync: *fsync,
 		HeartbeatInterval: *heartbeat, ElectionTimeout: *election,
 		DisablePreVote: !*preVote, DisableCheckQuorum: !*quorum,
-		SegmentBytes: int64(*segmentMB) << 20,
-		Logf:         func(format string, args ...any) { log.Info(fmt.Sprintf(format, args...), "event", "raft") },
+		SegmentBytes: int64(*segmentMB) << 20, PreferredLeader: *preferred,
+		Logf: func(format string, args ...any) { log.Info(fmt.Sprintf(format, args...), "event", "raft") },
 	}
 	coreMetrics := server.NewCoreMetrics()
 	coreMetrics.Install(&ncfg)
@@ -112,7 +113,7 @@ func run(log *slog.Logger) error {
 	srv.Drops = tr.Dropped.Load
 	srv.Core = coreMetrics
 	if *admin {
-		srv.Admin = &nodeAdmin{tr: tr, log: log}
+		srv.Admin = &nodeAdmin{tr: tr, node: node, log: log}
 		log.Warn("admin fault-injection endpoints are ON (experiments only)")
 	}
 	httpSrv := &http.Server{Addr: *apiListen, Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second}
@@ -134,6 +135,16 @@ func run(log *slog.Logger) error {
 		stopErr = fmt.Errorf("raft node stopped: %v", node.Err()) // e.g. the disk failed
 	}
 
+	// A leader that is shutting down on purpose hands leadership over first,
+	// so the cluster keeps taking writes instead of waiting out an election
+	// timeout (a crash, by definition, cannot do this).
+	if stopErr == nil && node.Status().Role == core.Leader {
+		tctx, tcancel := context.WithTimeout(context.Background(), 2**election)
+		err := node.TransferLeadership(tctx, "")
+		tcancel()
+		log.Info("leadership transfer before shutdown", "err", err)
+	}
+
 	// Stop taking requests, let in-flight ones finish, then stop Raft.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -148,8 +159,14 @@ func run(log *slog.Logger) error {
 
 // nodeAdmin implements fault injection for experiments.
 type nodeAdmin struct {
-	tr  *core.TCPTransport
-	log *slog.Logger
+	tr   *core.TCPTransport
+	node *core.Node
+	log  *slog.Logger
+}
+
+func (a *nodeAdmin) Transfer(ctx context.Context, to string) error {
+	a.log.Warn("admin: transferring leadership", "to", to)
+	return a.node.TransferLeadership(ctx, to)
 }
 
 // Crash exits at once: no WAL close, no graceful shutdown, like kill -9.

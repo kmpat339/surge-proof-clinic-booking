@@ -46,10 +46,9 @@ func (r *Replica) submitReceipt(ctx context.Context, t booking.CmdType, h slotst
 // answer reflects every hold, confirm and release that completed before it was
 // called. See reads.go for how.
 func (r *Replica) ListOpen(ctx context.Context, clinicID, apptType string) ([]slotstore.Slot, error) {
-	if err := r.readBarrier(ctx); err != nil {
-		return nil, err
-	}
-	return r.fsm.ListOpen(clinicID, apptType, r.readTime()), nil
+	return leasedRead(r, ctx, func() []slotstore.Slot {
+		return r.fsm.ListOpen(clinicID, apptType, r.readTime())
+	})
 }
 
 // ---------------------------------------------------------------- setup helpers

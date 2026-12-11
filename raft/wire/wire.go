@@ -29,7 +29,17 @@ const (
 	PathAdminCrash   = "/admin/crash"   // exit immediately, like kill -9
 	PathAdminIsolate = "/admin/isolate" // body IsolateRequest: cut Raft traffic to/from these peers
 	PathAdminHeal    = "/admin/heal"    // undo isolate
+	// PathAdminTransfer hands leadership to another node (body TransferRequest).
+	// Not admin-only in spirit (it is how planned restarts avoid an election),
+	// but it changes the cluster, so it sits with the admin endpoints.
+	PathAdminTransfer = "/admin/transfer"
 )
+
+// TransferRequest is the body of POST /admin/transfer. To="" lets the
+// leader pick its most up-to-date follower.
+type TransferRequest struct {
+	To string `json:"to"`
+}
 
 // IsolateRequest is the body of POST /admin/isolate.
 type IsolateRequest struct {
@@ -113,6 +123,8 @@ type Status struct {
 	SnapshotsSent      uint64 `json:"snapshots_sent"`
 	SnapshotsInstalled uint64 `json:"snapshots_installed"`
 	SnapshotsTaken     uint64 `json:"snapshots_taken"`
+	TransferringTo     string `json:"transferring_to,omitempty"`
+	LeaderTransfers    uint64 `json:"leader_transfers"`
 	StateMachineErr    string `json:"state_machine_error,omitempty"`
 }
 

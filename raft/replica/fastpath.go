@@ -31,6 +31,9 @@ type inflight struct {
 //     concurrent with this request and may be ordered after it.
 //  3. A rejection or a replay changes no state, so answering it is a read.
 //     Granting a hold changes state and always goes through the log.
+//  4. The lease is checked again AFTER reading state. If it is still valid,
+//     the read happened while no other leader could exist, even if this
+//     goroutine was paused in between (or a leadership transfer started).
 func (r *Replica) fastPath(cmd booking.Command) (res booking.Result, decided, replay bool, wait <-chan struct{}, keys []string) {
 	s := r.node.Status()
 	if !s.LeaseValid(time.Now()) || r.fsm.Applied() < s.TermStart {
@@ -40,6 +43,9 @@ func (r *Replica) fastPath(cmd booking.Command) (res booking.Result, decided, re
 	defer r.mu.Unlock()
 
 	pc := r.fsm.PrecheckHold(cmd, r.cfg.Clock().UTC())
+	if pc.Decided && !stillLeased(r.node.Status(), s.Term) {
+		return booking.Result{}, false, false, nil, nil // lease ran out while we read: use the log
+	}
 	if pc.Decided {
 		if pc.Replay {
 			r.fastReplays.Add(1)

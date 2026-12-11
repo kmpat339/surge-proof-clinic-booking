@@ -41,6 +41,9 @@ type Admin interface {
 	Crash()                 // stop at once, with no clean shutdown (like kill -9)
 	Isolate(peers []string) // drop Raft traffic to and from these peers
 	Heal()                  // undo Isolate
+	// Transfer hands leadership to `to` ("" = best follower) and returns once
+	// this node is no longer leader.
+	Transfer(ctx context.Context, to string) error
 }
 
 // New creates the server for a replica. apiAddrs lets non-leaders tell
@@ -86,6 +89,19 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("POST "+wire.PathAdminHeal, func(w http.ResponseWriter, _ *http.Request) {
 			s.Admin.Heal()
 			writeJSON(w, http.StatusOK, wire.OK{Status: "healed"})
+		})
+		mux.HandleFunc("POST "+wire.PathAdminTransfer, func(w http.ResponseWriter, r *http.Request) {
+			var req wire.TransferRequest
+			if !readJSON(w, r, &req) {
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			defer cancel()
+			if err := s.Admin.Transfer(ctx, req.To); err != nil {
+				s.fail(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, wire.OK{Status: "transferred"})
 		})
 	}
 	mux.HandleFunc("GET "+wire.PathHealth, func(w http.ResponseWriter, _ *http.Request) {
@@ -218,7 +234,7 @@ func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
 		Batches: bs.Batches, Commands: bs.Commands, FastRejects: bs.FastRejects, FastReplays: bs.FastReplays,
 		InflightWaits: bs.Waits, LeaseReads: bs.LeaseReads, ReadIndexReads: bs.ReadIndexReads,
 		SnapshotIndex: st.SnapshotIndex, SnapshotsSent: st.SnapshotsSent, SnapshotsInstalled: st.SnapshotsInstalled,
-		SnapshotsTaken: bs.Snapshots,
+		SnapshotsTaken: bs.Snapshots, TransferringTo: st.TransferringTo, LeaderTransfers: st.LeaderTransfers,
 	}
 	if s.Drops != nil {
 		out.TransportDrops = s.Drops()

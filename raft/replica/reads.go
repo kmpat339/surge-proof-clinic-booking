@@ -17,15 +17,22 @@ import (
 //   - ReadIndex (fallback, one heartbeat round): when there is no valid lease
 //     (just elected, or leases disabled), confirm with a majority that we are
 //     still leader, then wait until the commit index from that moment is applied.
-func (r *Replica) readBarrier(ctx context.Context) error {
+//
+// With a lease, the caller must confirm it still holds AFTER reading (see
+// leasedRead): a read is only covered by the lease if the lease was valid
+// when the read finished.
+func (r *Replica) readBarrier(ctx context.Context) (leaseTerm uint64, err error) {
 	s := r.node.Status()
 	if s.Role != core.Leader {
-		return &core.NotLeaderError{Leader: s.Leader}
+		return 0, &core.NotLeaderError{Leader: s.Leader}
 	}
 	if s.LeaseValid(time.Now()) && r.fsm.Applied() >= s.TermStart {
-		r.leaseReads.Add(1)
-		return nil
+		return s.Term, nil
 	}
+	return 0, r.readIndexBarrier(ctx)
+}
+
+func (r *Replica) readIndexBarrier(ctx context.Context) error {
 	idx, err := r.node.ReadIndex(ctx)
 	if err != nil {
 		return err
@@ -35,6 +42,34 @@ func (r *Replica) readBarrier(ctx context.Context) error {
 	}
 	r.readIndexReads.Add(1)
 	return nil
+}
+
+// leasedRead runs read linearizably: under the lease when possible (checked
+// before and after the read), otherwise after a ReadIndex round.
+func leasedRead[T any](r *Replica, ctx context.Context, read func() T) (T, error) {
+	var zero T
+	term, err := r.readBarrier(ctx)
+	if err != nil {
+		return zero, err
+	}
+	out := read()
+	if term == 0 {
+		return out, nil // ReadIndex path
+	}
+	if stillLeased(r.node.Status(), term) {
+		r.leaseReads.Add(1)
+		return out, nil
+	}
+	// The lease ended while we were reading: confirm leadership the slow way.
+	if err := r.readIndexBarrier(ctx); err != nil {
+		return zero, err
+	}
+	return read(), nil
+}
+
+// stillLeased reports whether s still holds the lease it had in term.
+func stillLeased(s core.Status, term uint64) bool {
+	return s.Term == term && s.LeaseValid(time.Now())
 }
 
 // readTime is the time reads judge hold expiry at: the leader's clock, but

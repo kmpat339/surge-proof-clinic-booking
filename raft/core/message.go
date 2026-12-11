@@ -21,11 +21,19 @@ const (
 	// MsgSnap is InstallSnapshot: leader -> a follower that needs entries the
 	// leader has already compacted away. The follower answers with MsgAppResp.
 	MsgSnap
+	// MsgTimeoutNow is leadership transfer (Raft thesis §3.10): the leader
+	// tells an up-to-date follower to start an election right away.
+	MsgTimeoutNow
 )
+
+// voteTransfer in a MsgVote's Ctx marks an election started by MsgTimeoutNow.
+// Voters grant it even while they still hear from the old leader (the old
+// leader asked for it, and gave up its lease first).
+const voteTransfer = 1
 
 var msgNames = map[MsgType]string{
 	MsgApp: "App", MsgAppResp: "AppResp", MsgHeartbeat: "Heartbeat", MsgHeartbeatResp: "HeartbeatResp",
-	MsgVote: "Vote", MsgVoteResp: "VoteResp", MsgPreVote: "PreVote", MsgPreVoteResp: "PreVoteResp", MsgSnap: "Snap",
+	MsgVote: "Vote", MsgVoteResp: "VoteResp", MsgPreVote: "PreVote", MsgPreVoteResp: "PreVoteResp", MsgSnap: "Snap", MsgTimeoutNow: "TimeoutNow",
 }
 
 func (t MsgType) String() string {
@@ -43,6 +51,7 @@ func (t MsgType) String() string {
 //	MsgHeartbeat:    Commit (capped at what this follower is known to have), Ctx
 //	MsgHeartbeatResp: Ctx
 //	MsgVote/PreVote: Index=lastLogIndex, LogTerm=lastLogTerm
+//	MsgVote:         Ctx=voteTransfer if the leader asked for this election (MsgTimeoutNow)
 //	*VoteResp:       Reject=false means granted
 //	MsgSnap:         Index/LogTerm=last entry the snapshot covers, Snap=state machine data,
 //	                 Commit, Ctx; answered by MsgAppResp with Index=Index

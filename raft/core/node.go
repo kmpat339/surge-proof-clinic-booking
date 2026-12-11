@@ -26,6 +26,8 @@ var (
 	// ErrCompactionBusy means a snapshot is already waiting to be processed;
 	// try again after applying more entries.
 	ErrCompactionBusy = errors.New("core: a snapshot is already queued")
+	// ErrTransferFailed means leadership did not move within the timeout.
+	ErrTransferFailed = errors.New("core: leadership transfer did not complete")
 )
 
 // NotLeaderError is returned when a request reaches a node that is not the
@@ -70,6 +72,9 @@ type Status struct {
 	SnapshotIndex      uint64
 	SnapshotsSent      uint64 // leader: InstallSnapshot messages sent to followers
 	SnapshotsInstalled uint64 // follower: snapshots received from a leader and installed
+	// TransferringTo is, on a leader, the node it is handing leadership to.
+	TransferringTo  string
+	LeaderTransfers uint64 // leadership transfers this node started as leader
 }
 
 // LeaseValid reports whether the leader can answer reads from its own state
@@ -129,6 +134,11 @@ type compactReq struct {
 	data  []byte
 }
 
+type transferReq struct {
+	to   string
+	resp chan error
+}
+
 type snapSaved struct {
 	snap *Snapshot
 	took time.Duration
@@ -185,13 +195,23 @@ type Node struct {
 	snapWriting   bool      // a local snapshot file is being written
 	snapQueued    *Snapshot // newer local snapshot waiting for that write to finish
 
+	// Leadership transfer.
+	leaderSince      time.Time
+	transferTo       string    // leader: handing leadership to this node
+	transferSent     bool      // MsgTimeoutNow already sent
+	transferDeadline time.Time // give up (and accept writes again) after this
+	noLeaseTerm      uint64    // a transfer was started in this term: no lease for the rest of it
+	campaignTransfer bool      // the election being started was asked for by the leader
+
 	elections, leaderChanges          uint64
 	snapshotsSent, snapshotsInstalled uint64
+	transfers                         uint64
 
 	// --- channels ---
 	propC      chan proposal
 	readC      chan readRequest
 	compactC   chan compactReq
+	transferC  chan transferReq
 	snapSavedC chan snapSaved
 	applyC     chan []Entry
 	stopC      chan struct{}
@@ -239,6 +259,7 @@ func NewNode(cfg Config, tr Transport) (*Node, error) {
 		propC:      make(chan proposal, 4096),
 		readC:      make(chan readRequest, 4096),
 		compactC:   make(chan compactReq, 1),
+		transferC:  make(chan transferReq, 1),
 		snapSavedC: make(chan snapSaved, 1),
 		applyC:     make(chan []Entry, 1024),
 		stopC:      make(chan struct{}),
@@ -341,6 +362,51 @@ func (n *Node) Propose(ctx context.Context, data []byte) (index, term uint64, er
 	}
 }
 
+// TransferLeadership hands leadership to another node without waiting for an
+// election timeout (Raft thesis §3.10): the leader stops taking new writes,
+// brings the target fully up to date, and tells it to start an election
+// immediately. to="" picks the most up-to-date follower. It returns once this
+// node is no longer leader, or ErrTransferFailed if that did not happen
+// before ctx ended (the node then keeps leading, without a lease).
+//
+// Used for planned restarts (raftnode transfers on SIGTERM) and to keep the
+// leader in a preferred availability zone. A crash still costs an election
+// timeout.
+func (n *Node) TransferLeadership(ctx context.Context, to string) error {
+	r := transferReq{to: to, resp: make(chan error, 1)}
+	select {
+	case n.transferC <- r:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-n.doneC:
+		return ErrStopped
+	}
+	select {
+	case err := <-r.resp:
+		if err != nil {
+			return err
+		}
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-n.doneC:
+		return ErrStopped
+	}
+	tk := time.NewTicker(5 * time.Millisecond)
+	defer tk.Stop()
+	for {
+		if n.Status().Role != Leader {
+			return nil
+		}
+		select {
+		case <-tk.C:
+		case <-ctx.Done():
+			return ErrTransferFailed
+		case <-n.doneC:
+			return ErrStopped
+		}
+	}
+}
+
 // ReadIndex returns a commit index that is safe to read at: once the state
 // machine has applied up to it, a read reflects every write that completed
 // before ReadIndex was called (linearizable). It costs one heartbeat round to
@@ -392,6 +458,8 @@ func (n *Node) run() {
 			n.handleRead(r)
 		case c := <-n.compactC:
 			n.handleCompact(c)
+		case t := <-n.transferC:
+			t.resp <- n.startTransfer(t.to)
 		case s := <-n.snapSavedC:
 			if s.err != nil {
 				err := fmt.Errorf("%w: snapshot %d: %v", ErrDiskFailed, s.snap.Index, s.err)
@@ -422,6 +490,7 @@ func (n *Node) publish() {
 		TermStart:       n.termStart,
 		Elections:       n.elections, LeaderChanges: n.leaderChanges,
 		SnapshotsSent: n.snapshotsSent, SnapshotsInstalled: n.snapshotsInstalled,
+		TransferringTo: n.transferTo, LeaderTransfers: n.transfers,
 	}
 	if n.snap != nil {
 		s.SnapshotIndex = n.snap.Index
@@ -552,6 +621,14 @@ func (n *Node) resetElectionTimer() {
 
 func (n *Node) tick(d time.Duration) {
 	if n.role == Leader {
+		if n.transferTo != "" && time.Now().After(n.transferDeadline) {
+			// If MsgTimeoutNow went out we stay without a lease until the term
+			// changes (a transfer election could still start); reads then use
+			// ReadIndex. If it never went out, nothing changed.
+			n.cfg.Logf("%s: leadership transfer to %s timed out (timeout-now sent: %v); continuing as leader", n.cfg.ID, n.transferTo, n.transferSent)
+			n.transferTo, n.transferSent = "", false
+		}
+		n.maybeTransferToPreferred()
 		n.heartbeatElapsed += d
 		if n.heartbeatElapsed >= n.cfg.HeartbeatInterval {
 			n.heartbeatElapsed = 0
@@ -605,6 +682,7 @@ func (n *Node) becomeFollower(term uint64, leader string) {
 	n.role = Follower
 	n.setLeader(leader)
 	n.resetElectionTimer()
+	n.transferTo, n.transferSent = "", false
 	if wasLeader {
 		n.leaseUntil = time.Time{}
 		n.progress = nil
@@ -665,10 +743,15 @@ func (n *Node) becomeCandidate() {
 		n.becomeLeader()
 		return
 	}
+	var ctx uint64
+	if n.campaignTransfer {
+		ctx = voteTransfer
+		n.campaignTransfer = false
+	}
 	for _, p := range n.cfg.Peers {
 		if p != n.cfg.ID {
 			n.tr.Send(Message{Type: MsgVote, From: n.cfg.ID, To: p, Term: n.hs.Term,
-				Index: n.lastIndex(), LogTerm: n.lastTerm()})
+				Index: n.lastIndex(), LogTerm: n.lastTerm(), Ctx: ctx})
 		}
 	}
 }
@@ -676,6 +759,8 @@ func (n *Node) becomeCandidate() {
 func (n *Node) becomeLeader() {
 	n.role = Leader
 	n.setLeader(n.cfg.ID)
+	n.leaderSince = time.Now()
+	n.transferTo, n.transferSent = "", false
 	n.heartbeatElapsed = 0
 	n.quorumElapsed = 0
 	n.leaseUntil = time.Time{}
@@ -715,9 +800,10 @@ func (n *Node) step(m Message) {
 			}
 			// A granted pre-vote echoes the term we asked about; nothing to update.
 		case MsgVote:
-			if n.inLeaderLease() {
+			if n.inLeaderLease() && m.Ctx != voteTransfer {
 				// We heard from a live leader recently; this candidate is probably a
 				// node that was cut off. Ignore it entirely (don't even bump our term).
+				// A transfer election is the exception: the leader started it.
 				return
 			}
 			n.becomeFollower(m.Term, "")
@@ -747,6 +833,14 @@ func (n *Node) step(m Message) {
 	case MsgSnap:
 		n.followLeader(m.From)
 		n.handleSnapshot(m)
+	case MsgTimeoutNow:
+		if n.role == Follower && m.From == n.leader {
+			// Our leader is handing over: campaign now, skipping Pre-Vote (the
+			// leader already knows we are up to date).
+			n.cfg.Logf("%s: leader %s asked us to take over (term %d)", n.cfg.ID, m.From, n.hs.Term)
+			n.campaignTransfer = true
+			n.becomeCandidate()
+		}
 	case MsgVote:
 		n.handleVote(m)
 	case MsgPreVote:
@@ -1002,8 +1096,14 @@ drain: // batching: take every proposal already waiting, append them together
 			break drain
 		}
 	}
-	if n.role != Leader {
-		err := &NotLeaderError{Leader: n.leader}
+	if n.role != Leader || n.transferTo != "" {
+		// During a transfer we stop taking writes so the target can catch up;
+		// the caller retries and finds the new leader.
+		leader := n.leader
+		if n.transferTo != "" {
+			leader = ""
+		}
+		err := &NotLeaderError{Leader: leader}
 		for _, p := range ps {
 			p.resp <- proposeResult{err: err}
 		}
@@ -1077,6 +1177,72 @@ func (n *Node) sendSnapshot(id string, pr *progress) {
 	n.cfg.Logf("%s: sending snapshot at index %d (%d bytes) to %s", n.cfg.ID, s.Index, len(s.Data), id)
 }
 
+// startTransfer begins handing leadership to `to` ("" = most up-to-date follower).
+func (n *Node) startTransfer(to string) error {
+	if n.role != Leader {
+		return &NotLeaderError{Leader: n.leader}
+	}
+	if to == "" {
+		var best uint64
+		for id, pr := range n.progress {
+			if to == "" || pr.match > best || (pr.match == best && id < to) {
+				to, best = id, pr.match
+			}
+		}
+	}
+	if to == n.cfg.ID {
+		return nil
+	}
+	if n.progress[to] == nil {
+		return fmt.Errorf("core: cannot transfer leadership to unknown node %q", to)
+	}
+	if n.transferTo == to {
+		return nil // already under way
+	}
+	n.transferTo, n.transferSent = to, false
+	n.transferDeadline = time.Now().Add(n.cfg.ElectionTimeout)
+	n.transfers++
+	n.cfg.Logf("%s: transferring leadership to %s (term %d)", n.cfg.ID, to, n.hs.Term)
+	n.maybeSendTimeoutNow(to)
+	n.sendAppend(to)
+	return nil
+}
+
+// maybeSendTimeoutNow tells the transfer target to campaign once it has every
+// entry we have (so it is sure to win the election).
+func (n *Node) maybeSendTimeoutNow(id string) {
+	if n.transferTo != id || n.transferSent {
+		return
+	}
+	if pr := n.progress[id]; pr != nil && pr.match == n.lastIndex() {
+		// The target's voters will ignore our lease (they grant a transfer vote
+		// even while hearing from us), so from this moment we must not serve
+		// anything on the strength of a lease, for the rest of this term: the
+		// election may start whenever MsgTimeoutNow arrives. Publish the
+		// lease-free status BEFORE sending, so no reader sees a valid lease once
+		// another leader can exist. (Until now, while the target was catching
+		// up, the lease stayed valid: nobody could campaign on our behalf.)
+		n.leaseUntil = time.Time{}
+		n.noLeaseTerm = n.hs.Term
+		n.publish()
+		n.tr.Send(Message{Type: MsgTimeoutNow, From: n.cfg.ID, To: id, Term: n.hs.Term})
+		n.transferSent = true
+	}
+}
+
+// maybeTransferToPreferred moves leadership to Config.PreferredLeader once
+// it is caught up, so the leader sits next to most clients.
+func (n *Node) maybeTransferToPreferred() {
+	p := n.cfg.PreferredLeader
+	if p == "" || p == n.cfg.ID || n.transferTo != "" || time.Since(n.leaderSince) < n.cfg.ElectionTimeout {
+		return
+	}
+	if pr := n.progress[p]; pr != nil && pr.state == replicate && pr.match == n.lastIndex() &&
+		(pr.recentActive || time.Since(pr.lastProgress) < n.cfg.ElectionTimeout) {
+		n.startTransfer(p)
+	}
+}
+
 func (n *Node) broadcastHeartbeat() {
 	n.newRound()
 	for id, pr := range n.progress {
@@ -1146,6 +1312,7 @@ func (n *Node) handleAppendResp(m Message) {
 			}
 		}
 		n.maybeCommit()
+		n.maybeSendTimeoutNow(m.From)
 	} else if pr.state == probe {
 		pr.paused = false
 	}
@@ -1217,7 +1384,7 @@ func (n *Node) quorumRound() uint64 {
 // T + ElectionTimeout. We subtract LeaseMargin for clock-rate drift.
 func (n *Node) advanceLeaseAndReads() {
 	r := n.quorumRound()
-	if sent, ok := n.roundSent[r]; ok && !n.cfg.DisableCheckQuorum {
+	if sent, ok := n.roundSent[r]; ok && !n.cfg.DisableCheckQuorum && n.noLeaseTerm != n.hs.Term {
 		if until := sent.Add(n.cfg.ElectionTimeout - n.cfg.LeaseMargin); until.After(n.leaseUntil) {
 			n.leaseUntil = until
 		}
