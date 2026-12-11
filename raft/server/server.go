@@ -164,7 +164,7 @@ func (s *Server) hold(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, wire.Receipt{ClinicID: h.ClinicID, SlotID: h.SlotID,
-		PatientID: h.PatientID, ExpiresAt: h.ExpiresAt})
+		PatientID: h.PatientID, ExpiresAt: h.ExpiresAt, Replayed: h.Replayed})
 }
 
 func (s *Server) receipt(t booking.CmdType, okStatus string) http.HandlerFunc {

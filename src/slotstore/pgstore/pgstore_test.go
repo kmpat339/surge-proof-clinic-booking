@@ -55,7 +55,7 @@ func TestHoldConfirmRelease(t *testing.T) {
 	seed(t, s, c, "a", "b")
 
 	h, err := s.Hold(ctx, c, "a", "alice", "k1")
-	if err != nil || h.ExpiresAt.Before(time.Now()) {
+	if err != nil || h.ExpiresAt.Before(time.Now()) || h.Replayed {
 		t.Fatalf("hold: %+v %v", h, err)
 	}
 	if _, err := s.Hold(ctx, c, "a", "bob", "k2"); !errors.Is(err, slotstore.ErrSlotTaken) {
@@ -66,7 +66,7 @@ func TestHoldConfirmRelease(t *testing.T) {
 	}
 	// A retry with the same key gets the same receipt and writes nothing.
 	again, err := s.Hold(ctx, c, "a", "alice", "k1")
-	if err != nil || !again.ExpiresAt.Equal(h.ExpiresAt) {
+	if err != nil || !again.ExpiresAt.Equal(h.ExpiresAt) || !again.Replayed {
 		t.Fatalf("retry: %+v %v, want %v", again, err, h.ExpiresAt)
 	}
 	// The same patient with a NEW key is a new request: the slot is taken.

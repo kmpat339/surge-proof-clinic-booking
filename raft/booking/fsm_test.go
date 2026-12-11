@@ -153,6 +153,10 @@ func TestIdempotentRetry(t *testing.T) {
 	// The client timed out and retries with the same key, even after confirming.
 	h.one(t0.Add(time.Minute), confirm(first.Hold))
 	again := h.one(t0.Add(2*time.Minute), hold("c1", "s1", "alice", "k"))
+	if first.Hold.Replayed || !again.Hold.Replayed {
+		t.Fatalf("Replayed: first %v, retry %v", first.Hold.Replayed, again.Hold.Replayed)
+	}
+	again.Hold.Replayed = false
 	if !reflect.DeepEqual(again, first) {
 		t.Fatalf("retry got %+v, first answer was %+v", again, first)
 	}

@@ -227,7 +227,7 @@ func (f *FSM) hold(c Command) Result {
 		idemKey = c.Patient + "\x00" + c.IdemKey
 		if rec, ok := f.idem[idemKey]; ok {
 			f.stats.Replays++
-			return rec.res // a retry: return the first answer, do nothing again
+			return replayed(rec.res) // a retry: return the first answer, do nothing again
 		}
 	}
 	res := f.doHold(c)
@@ -241,6 +241,14 @@ func (f *FSM) hold(c Command) Result {
 		f.idemQ = append(f.idemQ, idemExpiry{key: idemKey, at: f.now.Add(IdemTTL)})
 	}
 	return res
+}
+
+// replayed marks a stored hold answer as a replay (slotstore.Hold.Replayed).
+func replayed(r Result) Result {
+	if r.Code == OK {
+		r.Hold.Replayed = true
+	}
+	return r
 }
 
 func (f *FSM) doHold(c Command) Result {
@@ -676,7 +684,7 @@ func (f *FSM) PrecheckHold(c Command, now time.Time) Precheck {
 	}
 	if c.IdemKey != "" {
 		if rec, ok := f.idem[c.Patient+"\x00"+c.IdemKey]; ok {
-			return Precheck{Decided: true, Replay: true, Result: rec.res}
+			return Precheck{Decided: true, Replay: true, Result: replayed(rec.res)}
 		}
 	}
 	k := key(c.Clinic, c.ID)

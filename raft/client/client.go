@@ -204,14 +204,17 @@ func (c *Client) groupOf(ctx context.Context, clinic string) int {
 // Hold reserves a slot, or one dose if slotID names a dose pool.
 func (c *Client) Hold(ctx context.Context, clinicID, slotID, patientID, idempotencyKey string) (slotstore.Hold, error) {
 	var rc wire.Receipt
-	_, err := c.do(ctx, request{group: wire.RouteGroup(clinicID, slotID, patientID, c.groupCount(ctx)), method: http.MethodPost, path: wire.PathHold,
+	ambiguous, err := c.do(ctx, request{group: wire.RouteGroup(clinicID, slotID, patientID, c.groupCount(ctx)), method: http.MethodPost, path: wire.PathHold,
 		body: wire.HoldRequest{ClinicID: clinicID, SlotID: slotID, PatientID: patientID, IdempotencyKey: idempotencyKey}, out: &rc,
 		bin:   &wire.BinRequest{Op: wire.BinHold, ClinicID: clinicID, SlotID: slotID, PatientID: patientID, IdempotencyKey: idempotencyKey},
 		binOK: func(r *wire.BinResponse) { rc = r.Receipt }})
 	if err != nil {
 		return slotstore.Hold{}, err
 	}
-	return slotstore.Hold{ClinicID: rc.ClinicID, SlotID: rc.SlotID, PatientID: rc.PatientID, ExpiresAt: rc.ExpiresAt}, nil
+	// Replayed only if the caller itself retried: a replay of an attempt
+	// this call made (its reply was lost) is still this call's first write.
+	return slotstore.Hold{ClinicID: rc.ClinicID, SlotID: rc.SlotID, PatientID: rc.PatientID, ExpiresAt: rc.ExpiresAt,
+		Replayed: rc.Replayed && !ambiguous}, nil
 }
 
 // Confirm turns a live hold into a booking (safe to retry).

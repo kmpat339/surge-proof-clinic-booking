@@ -127,6 +127,9 @@ func TestClientLostReplyGetsSameReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hold after lost reply: %v", err)
 	}
+	if h.Replayed {
+		t.Fatal("a retry of this call's own attempt was reported as a replay")
+	}
 	if !dropped.Load() {
 		t.Fatal("test did not drop a reply")
 	}

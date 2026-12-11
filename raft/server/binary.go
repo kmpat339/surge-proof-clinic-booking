@@ -130,7 +130,7 @@ func (s *Server) binHandle(req *wire.BinRequest) []byte {
 		}
 		var h slotstore.Hold
 		h, err = s.repForHold(req.ClinicID, req.SlotID, req.PatientID).Hold(ctx, req.ClinicID, req.SlotID, req.PatientID, req.IdempotencyKey)
-		resp.Receipt = wire.Receipt{ClinicID: h.ClinicID, SlotID: h.SlotID, PatientID: h.PatientID, ExpiresAt: h.ExpiresAt}
+		resp.Receipt = wire.Receipt{ClinicID: h.ClinicID, SlotID: h.SlotID, PatientID: h.PatientID, ExpiresAt: h.ExpiresAt, Replayed: h.Replayed}
 	case wire.BinConfirm, wire.BinRelease:
 		if req.ClinicID == "" || req.SlotID == "" || req.PatientID == "" {
 			err = errBad("clinic_id, slot_id and patient_id are required")

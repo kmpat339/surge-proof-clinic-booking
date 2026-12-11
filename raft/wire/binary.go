@@ -164,6 +164,9 @@ func AppendResponse(b []byte, op uint8, r *BinResponse) []byte {
 		b = appendStr(b, r.Receipt.SlotID)
 		b = appendStr(b, r.Receipt.PatientID)
 		b = appendTime(b, r.Receipt.ExpiresAt)
+		if r.Receipt.Replayed {
+			b = append(b, 1) // optional trailing flag: older decoders ignore it
+		}
 	case r.Code == BinOK && op == BinList:
 		b = binary.AppendUvarint(b, uint64(len(r.Slots)))
 		for _, s := range r.Slots {
@@ -189,6 +192,9 @@ func DecodeResponse(p []byte, op uint8) (BinResponse, error) {
 	switch {
 	case r.Code == BinOK && op == BinHold:
 		r.Receipt = Receipt{ClinicID: d.str(), SlotID: d.str(), PatientID: d.str(), ExpiresAt: d.time()}
+		if d.err == nil && len(d.b) > 0 {
+			r.Receipt.Replayed = d.u8() == 1
+		}
 	case r.Code == BinOK && op == BinList:
 		n := d.uvarint()
 		if d.err == nil && n > uint64(len(d.b)) {

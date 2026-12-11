@@ -55,7 +55,7 @@ func TestBinaryProtocolEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	again, err := c.Hold(ctx, "c1", "a", "alice", "k-alice")
-	if err != nil || again != h {
+	if err != nil || !again.Replayed || again.ExpiresAt != h.ExpiresAt || again.SlotID != h.SlotID {
 		t.Fatalf("retry got %+v %v, want the original %+v", again, err, h)
 	}
 	if _, err := c.Hold(ctx, "c1", "a", "bob", "k-bob"); !errors.Is(err, slotstore.ErrSlotTaken) {
@@ -289,4 +289,27 @@ func TestMultiRaftSpreadsLeadersAndRoutes(t *testing.T) {
 		t.Fatalf("clinics did not spread over the groups: %v", perGroup)
 	}
 	t.Logf("slots per group: %v", perGroup)
+}
+
+// A caller's own retry (same patient and key) is reported as Replayed, over
+// both protocols; the first hold is not.
+func TestHoldReplayedFlag(t *testing.T) {
+	for _, proto := range []string{ProtocolAuto, ProtocolHTTP} {
+		lc := localcluster.Start(t, localcluster.Options{})
+		c, err := New(Config{Nodes: lc.Addrs(), Protocol: proto})
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedSlots(t, c, "s1")
+		ctx := context.Background()
+		first, err := c.Hold(ctx, "c1", "s1", "alice", "k")
+		if err != nil || first.Replayed {
+			t.Fatalf("%q first hold: %+v %v", proto, first, err)
+		}
+		again, err := c.Hold(ctx, "c1", "s1", "alice", "k")
+		if err != nil || !again.Replayed || !again.ExpiresAt.Equal(first.ExpiresAt) {
+			t.Fatalf("%q retry: %+v %v", proto, again, err)
+		}
+		c.Close()
+	}
 }

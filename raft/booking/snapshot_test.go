@@ -137,8 +137,10 @@ func TestSnapshotKeepsIdempotencyRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(outs[0].Result, first) {
-		t.Fatalf("retry after restore got %+v, want the original %+v", outs[0].Result, first)
+	want := first
+	want.Hold.Replayed = true // the record survived the restore: this is a replay
+	if !reflect.DeepEqual(outs[0].Result, want) {
+		t.Fatalf("retry after restore got %+v, want the original %+v", outs[0].Result, want)
 	}
 	if outs[1].Result.Code != CodePatientHasHold {
 		t.Fatalf("one-hold-per-patient lost in the snapshot: %+v", outs[1].Result)

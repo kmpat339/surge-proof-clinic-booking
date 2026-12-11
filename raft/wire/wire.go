@@ -62,6 +62,9 @@ type Receipt struct {
 	SlotID    string    `json:"slot_id"`
 	PatientID string    `json:"patient_id"`
 	ExpiresAt time.Time `json:"expires_at,omitempty"`
+	// Replayed: this answered a retry with the original receipt and changed
+	// nothing (for the booking API's metrics; the API never shows it).
+	Replayed bool `json:"replayed,omitempty"`
 }
 
 // Slot is one open slot (or a dose pool with doses left).
