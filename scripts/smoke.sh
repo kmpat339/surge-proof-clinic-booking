@@ -7,6 +7,8 @@
 #
 # It books one real slot (patient "smoke-<time>"), picked from the open list,
 # so it can be re-run. Needs curl and jq. Exits 1 if any check fails.
+# Run it with HOLD_MODE=conditional (the default): naive and lock modes don't
+# handle retries, so the "retry with same key" checks fail there by design.
 set -u
 
 BASE="${1:-http://localhost:8080}"
@@ -29,7 +31,9 @@ check() {
 post() {
   local key_header=()
   [ -n "$2" ] && key_header=(-H "Idempotency-Key: $2")
-  curl -s -w ' %{http_code}' -X POST "$BASE$1" -H 'Content-Type: application/json' "${key_header[@]}" -d "$3"
+  # ${arr[@]+"${arr[@]}"} expands to nothing when the array is empty; a plain
+  # "${arr[@]}" errors under set -u on macOS's built-in bash 3.2
+  curl -s -w ' %{http_code}' -X POST "$BASE$1" -H 'Content-Type: application/json' ${key_header[@]+"${key_header[@]}"} -d "$3"
 }
 
 echo "smoke test against $BASE ($CLINIC, $TYPE, run $RUN)"

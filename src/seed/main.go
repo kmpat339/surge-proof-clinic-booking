@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"time"
@@ -37,6 +38,9 @@ func main() {
 	flag.Parse()
 	if *table == "" {
 		log.Fatal("set -table or TABLE_NAME")
+	}
+	if *clinics < 1 || *perType < 1 {
+		log.Fatal("-clinics and -per-type must be at least 1") // else it would wipe and write nothing
 	}
 
 	// the same client the booking service uses (local copy if -endpoint is set)
@@ -141,12 +145,16 @@ func putSlots(ctx context.Context, db *dynamodb.Client, table string, slots []sl
 }
 
 // batchWrite sends write requests 25 at a time. When DynamoDB is busy it hands
-// some back as "unprocessed"; those are re-sent after a short, growing pause.
+// some back as "unprocessed"; those are re-sent after a short, growing pause,
+// up to 10 tries per batch (50 ms doubling to ~26 s in total) before giving up.
 func batchWrite(ctx context.Context, db *dynamodb.Client, table string, reqs []types.WriteRequest) error {
 	for start := 0; start < len(reqs); start += batchSize {
 		batch := reqs[start:min(start+batchSize, len(reqs))] // the next (up to) 25; min is built into Go
 		pause := 50 * time.Millisecond
-		for len(batch) > 0 {
+		for try := 1; len(batch) > 0; try++ {
+			if try > 10 {
+				return fmt.Errorf("%d writes still unprocessed after 10 tries", len(batch))
+			}
 			out, err := db.BatchWriteItem(ctx, &dynamodb.BatchWriteItemInput{
 				RequestItems: map[string][]types.WriteRequest{table: batch},
 			})

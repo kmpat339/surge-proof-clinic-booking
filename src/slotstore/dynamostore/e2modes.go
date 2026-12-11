@@ -18,6 +18,9 @@ import (
 // also read "open", and every one of them is told it got the slot (the last
 // write silently wins in the table).
 // It has no retry handling: E2 sends each hold once.
+// Measuring it: every write overwrites the last, so the table always ends up
+// showing ONE owner. Double-bookings must be counted from client responses
+// (how many patients got 201 / 200 for the same slot), never from the table.
 // Input: clinic, slot, patient, idempotency key (stored, not checked).
 // Output: a Hold receipt, or ErrNotFound / ErrSlotTaken, or a DynamoDB error.
 func (s *Store) NaiveHold(ctx context.Context, clinicID, slotID, patientID, idempotencyKey string) (slotstore.Hold, error) {
