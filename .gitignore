@@ -65,3 +65,4 @@ __pycache__/
 *.tfplan
 # settings and image tags written by ./setup.sh (JSON tfvars)
 *.tfvars.json
+/api
