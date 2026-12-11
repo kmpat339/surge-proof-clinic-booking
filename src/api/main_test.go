@@ -10,13 +10,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore"
 	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore/memstore"
 )
 
 // newTestServer runs the real routes on a fresh in-memory store with the demo slots.
 func newTestServer(t *testing.T) *httptest.Server {
 	t.Helper()
-	s := &server{store: memstore.New(demoSlots(1, 2))}
+	s := &server{store: memstore.New(slotstore.DemoSlots(1, 2))}
 	ts := httptest.NewServer(newRouter(s, slog.New(slog.NewJSONHandler(io.Discard, nil))))
 	t.Cleanup(ts.Close)
 	return ts
@@ -91,10 +92,10 @@ func TestBookingFlowAndMetrics(t *testing.T) {
 }
 
 func TestDemoSlotsSize(t *testing.T) {
-	if n := len(demoSlots(3, 8)); n != 48 {
+	if n := len(slotstore.DemoSlots(3, 8)); n != 48 {
 		t.Errorf("default demo data: %d slots, want 48", n)
 	}
-	if n := len(demoSlots(50, 10)); n != 1000 {
+	if n := len(slotstore.DemoSlots(50, 10)); n != 1000 {
 		t.Errorf("SEED_CLINICS=50 SEED_SLOTS_PER_TYPE=10: %d slots, want 1000", n)
 	}
 }
