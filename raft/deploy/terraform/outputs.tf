@@ -40,7 +40,7 @@ output "ecr" {
 }
 
 output "results_bucket" {
-  value = aws_s3_bucket.results.bucket
+  value = terraform_data.results_bucket.output.bucket
 }
 
 output "estimated_cost_per_hour" {

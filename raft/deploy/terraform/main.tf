@@ -47,9 +47,24 @@ resource "aws_ecr_repository" "repo" {
   force_delete         = true
 }
 
-resource "aws_s3_bucket" "results" {
-  bucket        = "${var.name}-results-${data.aws_caller_identity.me.account_id}"
-  force_destroy = true
+# The results bucket is made with the AWS CLI, not aws_s3_bucket: the provider
+# reads the bucket's object-lock settings on every plan, and Learner Lab's
+# account policy denies that read (s3:GetBucketObjectLockConfiguration).
+# Runs where terraform runs; `destroy` empties and deletes it.
+locals {
+  results_bucket = "${var.name}-results-${data.aws_caller_identity.me.account_id}"
+  results_arn    = "arn:aws:s3:::${local.results_bucket}"
+}
+
+resource "terraform_data" "results_bucket" {
+  input = { bucket = local.results_bucket, region = var.region }
+  provisioner "local-exec" {
+    command = "aws s3api head-bucket --bucket ${self.input.bucket} --region ${self.input.region} || aws s3 mb s3://${self.input.bucket} --region ${self.input.region}"
+  }
+  provisioner "local-exec" {
+    when    = destroy
+    command = "aws s3 rb s3://${self.input.bucket} --force --region ${self.input.region}"
+  }
 }
 
 # ---------------------------------------------------------------- IAM (not in Learner Lab)
@@ -80,7 +95,7 @@ resource "aws_iam_role_policy" "node" {
     Version = "2012-10-17"
     Statement = [
       { Effect = "Allow", Action = ["dynamodb:*"], Resource = "arn:aws:dynamodb:${var.region}:${data.aws_caller_identity.me.account_id}:table/${var.name}-*" },
-      { Effect = "Allow", Action = ["s3:PutObject", "s3:GetObject", "s3:ListBucket"], Resource = [aws_s3_bucket.results.arn, "${aws_s3_bucket.results.arn}/*"] },
+      { Effect = "Allow", Action = ["s3:PutObject", "s3:GetObject", "s3:ListBucket"], Resource = [local.results_arn, "${local.results_arn}/*"] },
       # raft/scripts/exp/run-exp.sh on a load generator restarts the Raft nodes
       # with experiment settings over SSM, and creates fresh DynamoDB tables.
       { Effect = "Allow", Action = ["ssm:SendCommand", "ssm:GetCommandInvocation", "ssm:ListCommandInvocations", "ec2:DescribeInstances"], Resource = "*" },
@@ -161,7 +176,7 @@ module "loadgen" {
   registry          = local.registry
   loadgen_image     = local.images.loadgen
   raft_nodes        = module.raft.raft_nodes
-  results_bucket    = aws_s3_bucket.results.bucket
+  results_bucket    = terraform_data.results_bucket.output.bucket
   dynamodb_table    = module.baselines.dynamodb_table
 }
 

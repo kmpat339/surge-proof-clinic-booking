@@ -66,11 +66,27 @@ resource "aws_db_subnet_group" "db" {
   subnet_ids = var.subnet_ids
 }
 
+# The newest 16.x each engine offers in this region (a pinned minor version
+# disappears when AWS retires it).
+data "aws_rds_engine_version" "aurora" {
+  count   = var.aurora ? 1 : 0
+  engine  = "aurora-postgresql"
+  version = "16"
+  latest  = true
+}
+
+data "aws_rds_engine_version" "postgres" {
+  count   = var.rds ? 1 : 0
+  engine  = "postgres"
+  version = "16"
+  latest  = true
+}
+
 resource "aws_rds_cluster" "aurora" {
   count                  = var.aurora ? 1 : 0
   cluster_identifier     = "${var.name}-aurora"
   engine                 = "aurora-postgresql"
-  engine_version         = "16.4"
+  engine_version         = data.aws_rds_engine_version.aurora[0].version_actual
   database_name          = "booking"
   master_username        = "booking"
   master_password        = random_password.db[0].result
@@ -104,7 +120,7 @@ resource "aws_db_instance" "rds" {
   count                  = var.rds ? 1 : 0
   identifier             = "${var.name}-rds"
   engine                 = "postgres"
-  engine_version         = "16.4"
+  engine_version         = data.aws_rds_engine_version.postgres[0].version_actual
   instance_class         = var.rds_class
   allocated_storage      = 50
   storage_type           = "gp3"
