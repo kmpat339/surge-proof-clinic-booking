@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -74,7 +75,7 @@ func (a *App) loadtest(ctx context.Context, args []string) error {
 	}()
 
 	ui.Step(4, n, "Run", "Locust's output, from CloudWatch Logs")
-	results, exit, err := a.followLoadgen(ctx, outs, task, taskID)
+	results, exit, err := a.followLoadgen(ctx, outs, task, taskID, log)
 	if err != nil {
 		return err
 	}
@@ -215,7 +216,8 @@ func (a *App) runLoadgenTask(ctx context.Context, outs map[string]tfOutput, fami
 
 // followLoadgen streams the task's log into the log pane until it stops, and returns
 // the S3 location cloud.sh printed ("RESULTS s3://...") and Locust's exit code.
-func (a *App) followLoadgen(ctx context.Context, outs map[string]tfOutput, task, taskID string) (results string, exit int, err error) {
+// Every line also goes to .clinic/logs/loadtest.log, so the run's output is kept.
+func (a *App) followLoadgen(ctx context.Context, outs map[string]tfOutput, task, taskID string, log io.Writer) (results string, exit int, err error) {
 	cluster, group := str(outs, "cluster_name"), str(outs, "loadgen_log_group")
 	stream := "locust/locust/" + taskID
 	token, last, status := "", "", "PROVISIONING"
@@ -243,6 +245,7 @@ func (a *App) followLoadgen(ctx context.Context, outs map[string]tfOutput, task,
 		token = doc.Next
 		for _, e := range doc.Events {
 			fmt.Fprintln(a.ui.Log(), e.Message)
+			fmt.Fprintln(log, e.Message)
 			last = e.Message
 			if strings.HasPrefix(e.Message, "RESULTS s3://") {
 				results = strings.TrimSpace(strings.TrimPrefix(e.Message, "RESULTS "))
