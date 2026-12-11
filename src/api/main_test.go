@@ -161,3 +161,19 @@ func TestRetryIsDuplicateAndLogged(t *testing.T) {
 		t.Errorf("first line outcome %v (want held), request_id %v", lines[0]["outcome"], lines[1]["request_id"])
 	}
 }
+
+// A hold without an Idempotency-Key gets 400 and its log line says bad_request.
+func TestBadRequestIsLogged(t *testing.T) {
+	var logs bytes.Buffer
+	s := &server{store: memstore.New(slotstore.DemoSlots(1, 2))}
+	ts := httptest.NewServer(newRouter(s, slog.New(slog.NewJSONHandler(&logs, nil))))
+	t.Cleanup(ts.Close)
+
+	resp := post(t, ts.URL+"/holds", "", map[string]string{"clinic_id": "clinic-1", "slot_id": "2026-12-14T09:00", "patient_id": "p1"})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("missing key: got %d, want 400", resp.StatusCode)
+	}
+	if !strings.Contains(logs.String(), `"outcome":"bad_request"`) {
+		t.Errorf("log line should have outcome bad_request: %s", logs.String())
+	}
+}

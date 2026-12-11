@@ -183,12 +183,12 @@ func (s *server) listOpen(c *gin.Context) {
 func (s *server) hold(c *gin.Context) {
 	var req holdJSON
 	if err := c.ShouldBindJSON(&req); err != nil { // parse JSON + check the required fields
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		badRequest(c, err.Error())
 		return
 	}
 	key := c.GetHeader("Idempotency-Key")
 	if key == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "missing Idempotency-Key header"})
+		badRequest(c, "missing Idempotency-Key header")
 		return
 	}
 	c.Set("clinic_id", req.ClinicID) // picked up by the request log line
@@ -246,13 +246,21 @@ func (s *server) release(c *gin.Context) {
 func bindHold(c *gin.Context) (slotstore.Hold, bool) {
 	var b holdJSON
 	if err := c.ShouldBindJSON(&b); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		badRequest(c, err.Error())
 		return slotstore.Hold{}, false
 	}
 	c.Set("clinic_id", b.ClinicID)
 	c.Set("slot_id", b.SlotID)
 	c.Set("patient_id", b.PatientID)
 	return slotstore.Hold{ClinicID: b.ClinicID, SlotID: b.SlotID, PatientID: b.PatientID, ExpiresAt: b.ExpiresAt}, true
+}
+
+// badRequest answers a hold/confirm/release with bad input: 400 with the reason,
+// and outcome "bad_request" on the log line. It is not counted in
+// booking_operations_total, since the request never reached the store.
+func badRequest(c *gin.Context, reason string) {
+	c.Set("outcome", "bad_request")
+	c.JSON(http.StatusBadRequest, gin.H{"error": reason})
 }
 
 // writeErr turns a store error into an HTTP status and a short error code.
@@ -304,7 +312,7 @@ func requestLog(logger *slog.Logger) gin.HandlerFunc {
 // newRequestID returns 16 random hex characters, e.g. "9f2c41d0a7b3e655".
 func newRequestID() string {
 	b := make([]byte, 8)
-	rand.Read(b) // crypto/rand: never fails on supported systems
+	rand.Read(b) // crypto/rand; since Go 1.24 it never returns an error (it stops the program instead), so the error is ignored
 	return hex.EncodeToString(b)
 }
 
