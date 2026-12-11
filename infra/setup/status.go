@@ -102,6 +102,7 @@ func (a *App) status(ctx context.Context) error {
 		{"DynamoDB", strings.Join(sortStrings(names), ", ")},
 		{"Redis", str(outs, "redis_address")},
 		{"waiting room", str(outs, "waiting_room_queue_url")},
+		{"last seed", a.seedLine()},
 	})
 
 	a.statusSettings()
@@ -247,4 +248,12 @@ func monitoringWhere(outs map[string]tfOutput) string {
 		return str(outs, "grafana_url") + ", " + str(outs, "prometheus_url") + sDim.Render("   (public backup mode, your IP only; user admin)")
 	}
 	return "private: ./setup.sh grafana opens them on localhost:3000 / :9090" + sDim.Render("   (user admin)")
+}
+
+func (a *App) seedLine() string {
+	s, ok := a.lastSeed()
+	if !ok {
+		return sDim.Render("not seeded from this laptop: ./setup.sh seed")
+	}
+	return fmt.Sprintf("%s (%s)", s, s.SeededUTC)
 }

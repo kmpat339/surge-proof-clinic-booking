@@ -8,7 +8,7 @@ import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-APPT_TYPES = ["covid-vaccine", "flu-shot"]
+DEFAULT_TYPES = ["covid-vaccine", "flu-shot"]  # slotstore.DefaultTypes
 
 
 def _int(name, default):
@@ -27,9 +27,10 @@ def _float(name, default):
 
 @dataclass(frozen=True)
 class Config:
-    # what the booking service was seeded with (must match its SEED_* env)
+    # what the table was seeded with (./setup.sh seed, or the service's SEED_* env)
     seed_clinics: int
     seed_slots_per_type: int
+    seed_types: tuple
 
     # spread = slots across every clinic and type; concentrated = everyone on clinic-1 covid-vaccine
     workload: str
@@ -47,6 +48,8 @@ class Config:
 
     # where each worker writes its per-request history (empty = no history)
     history_dir: str
+    # also record the slot IDs every list returned ("open"); big at high request rates
+    history_list_open: bool
     # where shapes write stages.csv / steps.csv / summary.json (empty = current directory)
     results_dir: str
 
@@ -55,6 +58,8 @@ def load():
     return Config(
         seed_clinics=max(1, _int("SEED_CLINICS", 3)),
         seed_slots_per_type=max(1, _int("SEED_SLOTS_PER_TYPE", 8)),
+        seed_types=tuple(t.strip() for t in os.environ.get("SEED_TYPES", ",".join(DEFAULT_TYPES)).split(",") if t.strip())
+        or tuple(DEFAULT_TYPES),
         workload=os.environ.get("WORKLOAD", "spread"),
         think_min=_float("THINK_MIN", 0.5),
         think_max=_float("THINK_MAX", 1.5),
@@ -63,19 +68,21 @@ def load():
         backoff_max=_float("BACKOFF_MAX", 2.0),
         request_timeout=_float("REQUEST_TIMEOUT", 10.0),
         history_dir=os.environ.get("HISTORY_DIR", ""),
+        history_list_open=os.environ.get("HISTORY_LIST_OPEN", "0") == "1",
         results_dir=os.environ.get("RESULTS_DIR", ""),
     )
 
 
-def seed_slot_ids(seed_slots_per_type, appt_type):
-    """The slot IDs the service's demo seed gives one appointment type at every clinic.
+def seed_slot_ids(seed_slots_per_type, appt_type, types=tuple(DEFAULT_TYPES)):
+    """The slot IDs the seed gives one appointment type at every clinic.
 
-    Mirrors demoSlots in src/api/main.go: from 9:00 on Dec 14 2026, every 15 minutes,
-    each type in its own block of times. Used when a list comes back empty, so a
-    concentrated rush keeps trying (and mostly losing) slots instead of going quiet.
+    Mirrors slotstore.DemoSlots (used by src/seed and the in-memory store): from 9:00
+    UTC on Dec 14 2026, every 15 minutes, each type in its own block of times. Used when
+    a list comes back empty, so a concentrated rush keeps trying (and mostly losing)
+    slots instead of going quiet.
     """
     day = datetime(2026, 12, 14, 9, 0, tzinfo=timezone.utc)
-    t = APPT_TYPES.index(appt_type)
+    t = list(types).index(appt_type)
     return [
         (day + timedelta(minutes=15 * (t * seed_slots_per_type + i))).strftime("%Y-%m-%dT%H:%M")
         for i in range(seed_slots_per_type)
