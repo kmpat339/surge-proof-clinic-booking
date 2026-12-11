@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"sync"
 	"time"
 
@@ -35,8 +34,8 @@ func newDynamoTarget(ctx context.Context, table, endpoint string) (loadgen.Targe
 func (t *dynamoTarget) Name() string { return "dynamodb" }
 
 // Seed writes the dataset's slots as open items, in the same item format as
-// the store and its tests: clinic_id, slot_id, type, status=open, start (Unix
-// ms). BatchWriteItem takes 25 items per call; 16 calls run in parallel, and
+// the store and the team's seed script (src/seed): clinic_id, slot_id, type,
+// status=open, start (RFC 3339 string, which the store's ListOpen parses). BatchWriteItem takes 25 items per call; 16 calls run in parallel, and
 // unprocessed items (throttling) are retried with backoff.
 func (t *dynamoTarget) Seed(ctx context.Context, d loadgen.Dataset) error {
 	slots := d.Slots()
@@ -49,7 +48,7 @@ func (t *dynamoTarget) Seed(ctx context.Context, d loadgen.Dataset) error {
 				"slot_id":   &types.AttributeValueMemberS{Value: s.SlotID},
 				"type":      &types.AttributeValueMemberS{Value: s.Type},
 				"status":    &types.AttributeValueMemberS{Value: "open"},
-				"start":     &types.AttributeValueMemberN{Value: strconv.FormatInt(s.Start.UnixMilli(), 10)},
+				"start":     &types.AttributeValueMemberS{Value: s.Start.UTC().Format(time.RFC3339)},
 			}}})
 		}
 		batches = append(batches, b)
