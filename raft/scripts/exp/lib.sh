@@ -29,7 +29,10 @@ run() {
   local name=$1; shift
   log "run $name: $*"
   lg run "$@" -json "$OUT/$name.json" >"$OUT/$name.txt" 2>&1 || log "  $name exited with $?"
-  grep -E "req/s|WARNING|>>>" "$OUT/$name.txt" | tail -n 6 | sed 's/^/    /' | tee -a "$OUT/run.log"
+  # The stage table, fault events and fault-recovery rows (the cost table
+  # after "cost model:" is left to the .txt/.json), then any warnings.
+  { awk '/^cost model:/ { exit } /req\/s|>>>|^fault / || /^[a-z][^ ]* +[0-9.]+s +(n[0-9]+|all|ERR) /' "$OUT/$name.txt" | tail -n 10
+    grep WARNING "$OUT/$name.txt"; } | sed 's/^/    /' | tee -a "$OUT/run.log"
 }
 
 # A run ID that is new every time (runs never share slots).

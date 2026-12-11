@@ -18,10 +18,17 @@
 #                  and false elections under network jitter
 #   catchup    E11 a follower cut off for 10 s / 60 s / 5 min, then healed
 #   batch      E12 max batch size vs the latency-throughput curve (label the
-#                  disk with DISK=nvme|gp3 and run it on both deployments)
+#                  disk with DISK=nvme|gp3 and run it on both deployments);
+#                  BATCH_SLOTS (default 2,000,000) slots so it stays write-heavy
 #   snapshot   E13 snapshot pauses vs state-machine size
 #   multiraft  E14 1 vs 3 Raft groups with one leader per machine
+#                  (MR_SLOTS per clinic x 1000 clinics, default 3,000,000 slots)
 #   soak           long run (SOAK_MIN, default 120) with a follower killed every 15 min
+#                  (SOAK_SLOTS per clinic, default 25 per minute of soak)
+#
+# The slot counts are sized so the dataset is not sold out mid-run: once it
+# is, almost every request is a cheap rejection and a write-path comparison
+# (batch size, number of groups) shows nothing.
 #
 # Targets: raft always; DynamoDB when TABLE_NAME is set; Postgres when
 # DATABASE_URL is set (PG_NAME=aurora|rds labels it, PG_COST its USD/hour).
@@ -207,13 +214,20 @@ phase_catchup() {
 phase_batch() {
   local b
   local batches=${BATCHES:-1 16 64 2048} rates=${BATCH_RATES:-1000,5000,10000,20000,40000} disk=${DISK:-disk}
-  [ "$QUICK" = 1 ] && batches="1 2048" rates=1000,4000
+  local slots=${BATCH_SLOTS:-2000000} stage=${BATCH_STAGE:-30}
+  [ "$QUICK" = 1 ] && batches="1 2048" rates=1000,4000 slots=100000
   for b in $batches; do
-    local name="batch-$disk-b$b"
-    nodes_env MAX_BATCH="$b" && nodes_fresh
+    local name="batch-$disk-b$b" id
+    id=$(rid "$name")
+    # Seed with the default batch size (with MAX_BATCH=1 a 2M-slot seed takes
+    # minutes), then restart with the batch size under test; the log is kept.
+    nodes_env && nodes_fresh
+    lg seed -target raft -workload concentrated -slots "$slots" -run-id "$id" >"$OUT/$name.seed.txt" 2>&1 ||
+      log "  $name seed exited with $?"
+    nodes_env MAX_BATCH="$b"
     metrics_all "$name.pre"
-    run "$name" -target raft -cost-hourly "$RAFT_COST" -workload concentrated -mix "$MIX" -rates "$rates" \
-      -stage "${BATCH_STAGE:-45}s" -warmup "$(( ${BATCH_STAGE:-45} / 4 ))s" -no-stop -seed-first -run-id "$(rid "$name")"
+    run "$name" -target raft -cost-hourly "$RAFT_COST" -workload concentrated -slots "$slots" -mix "$MIX" -rates "$rates" \
+      -stage "${stage}s" -warmup "$(( stage / 4 ))s" -no-stop -run-id "$id"
     metrics_all "$name.post"
   done
   nodes_env
@@ -239,14 +253,14 @@ phase_snapshot() {
 # ------------------------------------------------------------------ E14 Multi-Raft
 phase_multiraft() {
   local g
-  local rates=${MR_RATES:-5000,10000,20000,40000,60000}
-  [ "$QUICK" = 1 ] && rates=2000,5000
+  local rates=${MR_RATES:-5000,10000,20000,40000,60000} slots=${MR_SLOTS:-3000} stage=${MR_STAGE:-30}
+  [ "$QUICK" = 1 ] && rates=2000,5000 slots=200
   for g in 1 3; do
     local name="multiraft-g$g"
     nodes_env GROUPS="$g" && nodes_fresh
     status_all "$name.pre"
-    run "$name" -target raft -cost-hourly "$RAFT_COST" -workload spread -clinics 1000 -slots 200 -rates "$rates" \
-      -stage "${MR_STAGE:-45}s" -warmup "$(( ${MR_STAGE:-45} / 4 ))s" -no-stop -seed-first -run-id "$(rid "$name")"
+    run "$name" -target raft -cost-hourly "$RAFT_COST" -workload spread -clinics 1000 -slots "$slots" -rates "$rates" \
+      -stage "${stage}s" -warmup "$(( stage / 4 ))s" -no-stop -seed-first -run-id "$(rid "$name")"
     status_all "$name.post"
   done
   nodes_env && nodes_fresh
@@ -257,11 +271,12 @@ phase_soak() {
   local t
   local min=${SOAK_MIN:-120} rate=${SOAK_RATE:-3000} fl=()
   [ "$QUICK" = 1 ] && min=2
+  local slots=${SOAK_SLOTS:-$(( min * 25 > 200 ? min * 25 : 200 ))}
   for t in $(seq 15 15 $((min - 1))); do fl+=(-fault "kill-follower@${t}m"); done
   nodes_fresh
   ( while sleep 60; do status_all "soak-$(date -u +%H%M)"; done ) &
   local sampler=$!
-  run soak -target raft -cost-hourly "$RAFT_COST" -workload spread -clinics 1000 -slots 200 -rates "$rate" \
+  run soak -target raft -cost-hourly "$RAFT_COST" -workload spread -clinics 1000 -slots "$slots" -rates "$rate" \
     -stage "${min}m" -warmup 0s -no-stop -seed-first -run-id "$(rid soak)" "${fl[@]}" -timeseries "$OUT/soak.ts.csv"
   kill $sampler 2>/dev/null
 }
