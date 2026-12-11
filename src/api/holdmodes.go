@@ -29,15 +29,26 @@ func (o holdOverride) Hold(ctx context.Context, clinicID, slotID, patientID, ide
 	return o.hold(ctx, clinicID, slotID, patientID, idempotencyKey)
 }
 
-// lockedHold wraps NaiveHold in a mutex. The mutex lives inside THIS server
-// process only: it stops two requests on the same server from overlapping, but
-// requests on other servers never see it.
-// Input: the DynamoDB store. Output: a hold function with its own private lock.
+// lockedHold wraps NaiveHold in a lock per slot. The locks live inside THIS
+// server only: two requests for the same slot on this server take turns, but
+// requests on other servers never see these locks.
+// Input: the DynamoDB store. Output: a hold function with its own private locks.
 func lockedHold(dyn *dynamostore.Store) holdFunc {
-	var mu sync.Mutex // one per call to lockedHold, i.e. one per server
+	var mu sync.Mutex                     // guards the locks map itself
+	locks := make(map[string]*sync.Mutex) // "clinic/slot" -> that slot's lock
 	return func(ctx context.Context, clinicID, slotID, patientID, idempotencyKey string) (slotstore.Hold, error) {
+		// find this slot's lock, creating it on first use
+		k := clinicID + "/" + slotID
 		mu.Lock()
-		defer mu.Unlock() // released after NaiveHold's read AND write are both done
+		l, ok := locks[k]
+		if !ok {
+			l = &sync.Mutex{}
+			locks[k] = l
+		}
+		mu.Unlock() // only held for the map lookup, a few nanoseconds
+
+		l.Lock()
+		defer l.Unlock() // released after NaiveHold's read AND write are both done
 		return dyn.NaiveHold(ctx, clinicID, slotID, patientID, idempotencyKey)
 	}
 }
@@ -45,7 +56,7 @@ func lockedHold(dyn *dynamostore.Store) holdFunc {
 // withHoldMode applies the HOLD_MODE env var to the DynamoDB store:
 //   - "conditional" (default when unset): the real design, one conditional write
 //   - "naive": read, then write with no condition
-//   - "lock": naive inside a per-server mutex
+//   - "lock": naive inside a per-slot lock that exists in one server only
 //
 // Output: the store to serve with, the mode name (for the startup log), or an
 // error for an unknown mode.
