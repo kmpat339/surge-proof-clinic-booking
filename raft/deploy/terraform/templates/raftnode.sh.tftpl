@@ -1,0 +1,50 @@
+#!/bin/bash
+# Boot script for a Raft node (Amazon Linux 2023). Rendered by Terraform.
+set -euxo pipefail
+dnf install -y docker xfsprogs
+systemctl enable --now docker
+
+# The WAL disk: the first disk that is not the root disk (NVMe instance store
+# or the gp3 data volume), XFS, mounted with noatime.
+ROOT_DISK=$(lsblk -no PKNAME "$(findmnt -no SOURCE /)")
+DATA_DISK=$(lsblk -dpno NAME,TYPE | awk '$2=="disk"{print $1}' | grep -v "/dev/$ROOT_DISK" | head -1 || true)
+mkdir -p /data
+if [ -n "$DATA_DISK" ]; then
+  blkid "$DATA_DISK" || mkfs.xfs -f "$DATA_DISK"
+  mount -o noatime "$DATA_DISK" /data
+  grep -q " /data " /etc/fstab || echo "$DATA_DISK /data xfs noatime,nofail 0 2" >> /etc/fstab
+fi
+# No reordering in the kernel for NVMe: the device queues are fast enough.
+for q in /sys/block/nvme*/queue/scheduler; do echo none > "$q" || true; done
+
+# Clocks: Amazon Linux 2023's chrony already uses the Amazon Time Sync Service
+# (169.254.169.123). Leader leases only need bounded clock RATE drift.
+
+aws ecr get-login-password --region ${region} | docker login --username AWS --password-stdin ${registry}
+
+docker pull ${raft_image}
+# on-failure: a crashed node (E6 R1 uses /admin/crash, exit 137) restarts and
+# rejoins from its WAL, as systemd Restart=always would do.
+docker run -d --name raftnode --network host --restart on-failure \
+  -v /data:/data \
+  -e RAFT_ID=${id} \
+  -e RAFT_PEERS=${raft_peers} \
+  -e API_PEERS=${api_peers} \
+  -e HEARTBEAT=${heartbeat} \
+  -e ELECTION_TIMEOUT=${election} \
+  -e PREFERRED_LEADER=${preferred} \
+  -e ADMIN_ENDPOINTS=${admin} \
+  -e GOMEMLIMIT=${gomemlimit}MiB \
+  -e GOGC=200 \
+  ${raft_image}
+%{ if api_on_node ~}
+
+# The booking API on the same machine (STORE_BACKEND=raft): no extra instances,
+# and its requests reach the leader without an extra hop through a balancer.
+docker pull ${api_image}
+docker run -d --name booking --network host --restart always \
+  -e STORE_BACKEND=raft \
+  -e RAFT_NODES=${raft_nodes} \
+  -e PORT=8080 \
+  ${api_image}
+%{ endif ~}

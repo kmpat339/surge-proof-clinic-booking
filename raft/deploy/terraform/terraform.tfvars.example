@@ -1,0 +1,15 @@
+# Copy to terraform.tfvars and edit.
+allowed_cidr = "203.0.113.7/32" # your IP: curl -s ifconfig.me
+
+# profile = "learnerlab"  # or "ideal" in your own account
+# arch    = "arm64"       # Graviton; "x86_64" if your lab refuses c7g/m7g
+
+# Baselines for E6 (each costs money while it exists):
+# dynamodb                  = true
+# dynamodb_warm_write_units = 10000  # pre-warmed run; 0 = cold on-demand table
+# aurora                    = true
+# rds                       = true
+
+# Release windows (WAL must be on EBS; Learner Lab: scheduler_role_arn = the LabRole ARN):
+# schedule           = true
+# scheduler_role_arn = "arn:aws:iam::123456789012:role/LabRole"

@@ -1,0 +1,27 @@
+#!/bin/bash
+# Boot script for a load generator (Amazon Linux 2023). Rendered by Terraform.
+set -euxo pipefail
+dnf install -y docker
+systemctl enable --now docker
+mkdir -p /results
+aws ecr get-login-password --region ${region} | docker login --username AWS --password-stdin ${registry}
+docker pull ${loadgen_image}
+
+# lg <loadgen args>: runs the load generator with this stack's addresses.
+cat > /usr/local/bin/lg <<'LG'
+#!/bin/bash
+exec docker run --rm --network host -v /results:/results \
+  -e RAFT_NODES="$RAFT_NODES" -e TABLE_NAME="$TABLE_NAME" -e DATABASE_URL="$DATABASE_URL" \
+  -e AWS_REGION="$AWS_REGION" \
+  "$LOADGEN_IMAGE" "$@"
+LG
+chmod +x /usr/local/bin/lg
+
+# The stack's addresses for every shell (and for SSM run-command scripts).
+cat > /etc/profile.d/e6.sh <<ENV
+export RAFT_NODES=${raft_nodes}
+export TABLE_NAME=${dynamodb_table}
+export RESULTS_BUCKET=${results_bucket}
+export AWS_REGION=${region}
+export LOADGEN_IMAGE=${loadgen_image}
+ENV
