@@ -184,7 +184,7 @@ func (a *App) stackRunning(ctx context.Context, outs map[string]tfOutput) bool {
 // deployVars are the settings worked out at deploy time:
 //   - deployment_max_percent: exactly one extra booking task during an update.
 //     ECS allows floor(count x max% / 100) tasks, so max% = 100 + ceil(100 / count).
-//   - operator_cidrs: this laptop's public IP, unless the settings file sets it.
+//   - operator_cidrs: in the public backup mode, this laptop's IP unless the settings set it.
 func (a *App) deployVars(ctx context.Context, outs map[string]tfOutput, running bool) ([]string, int, int) {
 	settings, _ := a.loadSettings()
 	count := 1
@@ -204,7 +204,8 @@ func (a *App) deployVars(ctx context.Context, outs map[string]tfOutput, running 
 	}
 	vars := []string{"-var", fmt.Sprintf("deployment_max_percent=%d", maxPercent)}
 
-	if _, set := settings["operator_cidrs"]; !set {
+	// only the public backup mode opens the ALB to an IP; private monitoring needs none
+	if public, _ := settings["monitoring_public"].(bool); public && settings["operator_cidrs"] == nil {
 		if ip := publicIP(ctx); ip != "" {
 			vars = append(vars, "-var", fmt.Sprintf(`operator_cidrs=["%s/32"]`, ip))
 			a.ui.Dim("Grafana/Prometheus open to this laptop's IP %s/32", ip)
@@ -373,10 +374,31 @@ func (a *App) verify(ctx context.Context, outs map[string]tfOutput) error {
 
 	if a.useSmoke() {
 		a.verifySmoke(ctx, api)
+	} else {
+		a.verifyAPI(ctx, api)
+	}
+
+	// Monitoring is private: reach it through a short port-forward (or the ALB in backup mode)
+	graf, prom := str(outs, "grafana_url"), str(outs, "prometheus_url")
+	if !monitoringPublic(outs) {
+		if !hasPlugin() {
+			a.ui.Warn("monitoring not checked: %s", installPlugin)
+			return nil
+		}
+		live = a.ui.Live("port-forward to the monitoring task (private)")
+		var closeAll func()
+		var err error
+		graf, prom, closeAll, err = a.openMonitoring(ctx, outs, freePort(0), freePort(0))
+		if err != nil {
+			live.Stop(false, "")
+			a.ui.Warn("monitoring not checked: %v", err)
+			return nil
+		}
+		defer closeAll()
+		live.Stop(true, "open")
 	}
 
 	// Prometheus: does discovery find every booking task, and are they scraped?
-	prom := str(outs, "prometheus_url")
 	want := 0
 	if svcs, err := a.describeServices(ctx, str(outs, "cluster_name"), str(outs, "service_name")); err == nil {
 		want = svcs[str(outs, "service_name")].RunningCount
@@ -395,10 +417,10 @@ func (a *App) verify(ctx context.Context, outs map[string]tfOutput) error {
 		live.Stop(true, "%d/%d up", up, want)
 	} else {
 		live.Stop(false, "%d/%d up", up, want)
-		a.ui.Warn("check %s/targets; if it can't be opened, operator_cidrs doesn't include this IP", prom)
+		a.ui.Warn("Prometheus → Status → Targets shows why (./setup.sh grafana opens it)")
 	}
 
-	a.verifyGrafana(ctx, outs)
+	a.verifyGrafana(ctx, graf, str(outs, "grafana_admin_password"))
 	return nil
 }
 
@@ -438,13 +460,26 @@ func (a *App) verifySmoke(ctx context.Context, api string) {
 	a.ui.OK("answers came from %s", strings.Join(list, ", "))
 }
 
-func (a *App) verifyGrafana(ctx context.Context, outs map[string]tfOutput) {
-	graf := str(outs, "grafana_url")
-	pw := str(outs, "grafana_admin_password")
-	live := a.ui.Live("Grafana " + graf)
+// verifyAPI lists open slots through the ALB: the real booking service answers with a
+// JSON list (the demo data seeds clinic-1 with covid-vaccine slots).
+func (a *App) verifyAPI(ctx context.Context, api string) {
+	url := api + "/clinics/clinic-1/slots?type=covid-vaccine"
+	body, err := getBody(ctx, url)
+	var slots []json.RawMessage
+	if err != nil || json.Unmarshal(body, &slots) != nil {
+		a.ui.Err("GET /clinics/clinic-1/slots?type=covid-vaccine: %v %s", err, strings.TrimSpace(string(body)))
+		return
+	}
+	a.ui.OK("booking API lists %d open covid-vaccine slots at clinic-1", len(slots))
+	if _, err := getBody(ctx, api+"/metrics"); err != nil {
+		a.ui.Warn("the booking service has no /metrics yet: Grafana's booking panels stay empty (infra/deploy-contract.md)")
+	}
+}
+
+func (a *App) verifyGrafana(ctx context.Context, graf, pw string) {
+	live := a.ui.Live("Grafana")
 	if err := waitHTTP(ctx, graf+"/api/health", 2*time.Minute, func(n int) { live.Set("waiting (try %d)", n) }); err != nil {
-		live.Stop(false, "no answer from this IP")
-		a.ui.Warn("operator_cidrs may not include this laptop's IP; ./setup.sh deploy again updates it")
+		live.Stop(false, "no answer")
 		return
 	}
 	live.Stop(true, "up")
@@ -472,8 +507,7 @@ func (a *App) summary(ctx context.Context, outs map[string]tfOutput) {
 		rows = append(rows, [2]string{"smoke test", str(outs, "alb_url") + "/smoke"})
 	}
 	rows = append(rows,
-		[2]string{"Grafana", str(outs, "grafana_url") + sDim.Render("   user admin, password: ./setup.sh status --secrets")},
-		[2]string{"Prometheus", str(outs, "prometheus_url")},
+		[2]string{"Grafana, Prometheus", monitoringWhere(outs)},
 		[2]string{"CloudWatch", str(outs, "dashboard_url")},
 		[2]string{"cost", a.costLine(ctx, outs)},
 	)

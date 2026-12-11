@@ -30,7 +30,14 @@ variable "allowed_cidrs" {
   default = ["0.0.0.0/0"]
 }
 
-# Who can open Grafana (:3000) and Prometheus (:9090) through the ALB.
+# Grafana and Prometheus are private; ./setup.sh grafana opens them with an SSM port-forward.
+# Backup if Learner Lab blocks that: true puts them behind the ALB (:3000/:9090) for operator_cidrs
+variable "monitoring_public" {
+  type    = bool
+  default = false
+}
+
+# Who can open Grafana/Prometheus through the ALB when monitoring_public is on.
 # ./setup.sh deploy fills in your current public IP when the settings don't set it
 variable "operator_cidrs" {
   type    = list(string)

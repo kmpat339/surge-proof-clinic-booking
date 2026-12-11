@@ -79,10 +79,24 @@ jobs:
             echo "no Dockerfile at the repo root yet; skipping"
           fi
 
+  locust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # the suite's own tests, in the same Locust version run.sh uses
+      - name: Unit tests
+        run: >
+          docker run --rm -v "$PWD/locust:/mnt/locust" -w /mnt/locust --entrypoint python
+          locustio/locust:2.47.0 -m unittest discover -s tests -v
+      - name: Locustfile loads
+        run: >
+          docker run --rm -v "$PWD/locust:/mnt/locust" -w /mnt/locust -e SHAPE=step
+          locustio/locust:2.47.0 -f locustfile.py --list
+
   scripts:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       # shellcheck ships on the GitHub ubuntu runners; settings in .shellcheckrc
       - name: Shellcheck
-        run: shellcheck -x setup.sh infra/scripts/*.sh
+        run: shellcheck -x setup.sh infra/scripts/*.sh locust/run.sh

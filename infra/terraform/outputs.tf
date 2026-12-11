@@ -62,13 +62,18 @@ output "waiting_room_queue_url" {
   value = module.waiting_room.queue_url
 }
 
+output "monitoring_public" {
+  description = "false: Grafana/Prometheus are private, open them with ./setup.sh grafana"
+  value       = var.monitoring_public
+}
+
 output "grafana_url" {
-  description = "Login: admin / terraform output -raw grafana_admin_password"
-  value       = "http://${module.booking_service.alb_dns_name}:3000"
+  description = "Only with monitoring_public; otherwise ./setup.sh grafana opens http://localhost:3000"
+  value       = var.monitoring_public ? "http://${module.booking_service.alb_dns_name}:3000" : ""
 }
 
 output "prometheus_url" {
-  value = "http://${module.booking_service.alb_dns_name}:9090"
+  value = var.monitoring_public ? "http://${module.booking_service.alb_dns_name}:9090" : ""
 }
 
 output "grafana_admin_password" {

@@ -29,6 +29,27 @@ resource "aws_lb_target_group" "this" {
   }
 }
 
+# Prometheus scrapes /metrics on each task inside the VPC; from the internet it is a 404
+resource "aws_lb_listener_rule" "hide_metrics" {
+  listener_arn = aws_lb_listener.http.arn
+  priority     = 10
+
+  condition {
+    path_pattern {
+      values = ["/metrics", "/metrics/*"]
+    }
+  }
+
+  action {
+    type = "fixed-response"
+    fixed_response {
+      content_type = "text/plain"
+      message_body = "not found"
+      status_code  = "404"
+    }
+  }
+}
+
 resource "aws_lb_listener" "http" {
   load_balancer_arn = aws_lb.this.arn
   port              = 80

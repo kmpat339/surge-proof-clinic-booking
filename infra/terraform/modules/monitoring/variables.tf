@@ -28,6 +28,11 @@ variable "security_group_id" {
   type = string
 }
 
+variable "public" {
+  type        = bool
+  description = "Backup access: put Grafana/Prometheus behind the booking ALB (:3000/:9090) instead of the SSM port-forward"
+}
+
 variable "alb_arn" {
   type        = string
   description = "ALB that gets the :3000 (Grafana) and :9090 (Prometheus) listeners"
