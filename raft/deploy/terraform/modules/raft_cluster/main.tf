@@ -59,6 +59,13 @@ resource "aws_instance" "node" {
     volume_size = 20
   }
 
+  # IMDSv2, reachable from containers (one extra hop) so they can use the
+  # instance role (DynamoDB, ECR, S3).
+  metadata_options {
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 2
+  }
+
   # The WAL on EBS when there is no instance store.
   dynamic "ebs_block_device" {
     for_each = var.instance_store ? [] : [1]

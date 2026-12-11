@@ -71,3 +71,6 @@ __pycache__/
 /d2/
 /d3/
 raft-data/
+
+# logs from raft/scripts/local/start-cluster.ps1
+/logs/

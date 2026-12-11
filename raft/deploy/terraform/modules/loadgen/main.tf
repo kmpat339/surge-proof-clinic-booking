@@ -32,6 +32,13 @@ resource "aws_instance" "lg" {
     volume_size = 30
   }
 
+  # IMDSv2, reachable from containers (one extra hop) so they can use the
+  # instance role (DynamoDB, ECR, S3).
+  metadata_options {
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 2
+  }
+
   user_data = templatefile("${path.module}/../../templates/loadgen.sh.tftpl", {
     region         = var.region
     registry       = var.registry
