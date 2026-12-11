@@ -59,8 +59,12 @@ func main() {
 		logger.Error("can't set up slot store", "err", err)
 		os.Exit(1)
 	}
-	logger.Info("slot store ready", "backend", backend)
+	ttl := time.Duration(envInt("CACHE_TTL_MS", 0)) * time.Millisecond
+	store, cacheMode := withCache(store, os.Getenv("REDIS_ADDR"), ttl)
+	logger.Info("slot store ready", "backend", backend, "cache", cacheMode)
+	
 	s := &server{store: store}
+
 
 	r := newRouter(s, logger)
 
