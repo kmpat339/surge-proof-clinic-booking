@@ -14,3 +14,7 @@ d1
 d2
 d3
 logs
+raft/bin
+raft/data
+raft/logs
+raft/results
