@@ -52,6 +52,12 @@ variable "booking_service_name" {
   description = "ECS service whose tasks Prometheus scrapes"
 }
 
+variable "extra_targets" {
+  type        = list(string)
+  default     = []
+  description = "More services to scrape, job=service:port (e.g. the admission worker)"
+}
+
 variable "booking_port" {
   type        = number
   description = "Port the booking tasks serve /metrics on"

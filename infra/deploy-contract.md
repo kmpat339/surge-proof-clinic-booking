@@ -28,6 +28,7 @@ Environment variables on every task (`terraform -chdir=infra/terraform output bo
 | `STORE_BACKEND` | `dynamodb` or `raft` | `--set store_backend=raft` | Khush / Nishit (E6) |
 | `CACHE_TTL_MS` | `1000` (only when `cache_ttl_ms` is set) | `./setup.sh deploy --set cache_ttl_ms=1000` | Milena (E3) |
 | `REDIS_ADDR` | `clinic-redis.xxxx.cache.amazonaws.com:6379` | | Milena |
+| `WAITING_ROOM_ENABLED` | `false` (default) or `true` | `./setup.sh deploy --set waiting_room_enabled=true` | Milena (E4) |
 | `WAITING_ROOM_QUEUE_URL` | `https://sqs.us-east-1.amazonaws.com/<acct>/clinic-waiting-room` | | Milena |
 
 AWS credentials come from the task role (LabRole, which has DynamoDB read/write). Don't set keys in the code or the image.
@@ -53,6 +54,22 @@ Every series also gets `instance` (task id), `az` and `revision` (task-definitio
 One table, `clinic-slots` (passed as `TABLE_NAME`): partition key `clinic_id` (S), sort key `slot_id` (S), on-demand billing, Contributor Insights on (shows the hot clinic in E1's concentrated workload). Holds, idempotency records and dose counters share it (single-table design).
 
 To add a table, add an entry to the `tables` block at the top of `infra/terraform/main.tf` and pass its name in the `environment` block there.
+
+## Admission worker (E4, Milena)
+
+The waiting room's admission worker runs as **its own ECS service with exactly one task** (one admitter = one admission rate and one random order for everyone in line; no load balancer, private subnets). The infra builds and runs it once the code exists:
+
+| | |
+|---|---|
+| Code | `src/admitter` (a `main` package), built from the repo root with `infra/admitter/Dockerfile` |
+| Binary | `admitter` (alpine image) |
+| On/off | `./setup.sh deploy --set waiting_room_enabled=true` runs 1 task and gives the booking service `WAITING_ROOM_ENABLED=true`; `false` (the default) runs 0 tasks and gives `WAITING_ROOM_ENABLED=false`. The service always exists, so E4's with/without runs switch with one setting |
+| Env it gets | `REDIS_ADDR`, `WAITING_ROOM_QUEUE_URL`, `AWS_REGION`, `PORT=8080`; `ADMIT_RATE` and `ADMIT_WINDOW_MS` when `admit_rate` / `admit_window_ms` are set; anything else via `admitter_extra_env` |
+| AWS access | task role LabRole (SQS receive/delete); Redis reachable (it runs in the booking tasks' security group) |
+| Metrics | if it serves `GET /metrics` on `PORT`, Prometheus scrapes it as job `admitter` (e.g. admissions per second, line length). `GET /health` is optional: there is no load balancer health check |
+| Logs | stdout → CloudWatch `/ecs/clinic-admitter` |
+
+The booking service reads `WAITING_ROOM_ENABLED` to decide whether a hold needs an admission (the `holds.Use(...)` hook in `newRouter`).
 
 ## Task count and autoscaling (E2)
 

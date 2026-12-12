@@ -28,7 +28,19 @@ func (a *App) images(smoke bool) []image {
 	mon := func(n string) image {
 		return image{name: n, context: a.path("infra", "monitoring", n), dockerfile: a.path("infra", "monitoring", n, "Dockerfile"), service: "monitoring", container: n}
 	}
-	return []image{booking, mon("prometheus"), mon("grafana"), mon("discovery")}
+	imgs := []image{booking, mon("prometheus"), mon("grafana"), mon("discovery")}
+	// E4's admission worker (Milena's src/admitter), once it is in the checkout
+	if a.hasAdmitter() {
+		imgs = append(imgs, image{name: "admitter", context: a.root, dockerfile: a.path("infra", "admitter", "Dockerfile"),
+			service: "admitter", container: "admitter"})
+	}
+	return imgs
+}
+
+// hasAdmitter: the waiting room's admission worker code is in this checkout.
+func (a *App) hasAdmitter() bool {
+	_, err := os.Stat(a.path("src", "admitter"))
+	return err == nil
 }
 
 // useSmoke: the smoke-test server stands in until the booking service's Dockerfile is at
@@ -193,14 +205,16 @@ func (a *App) containerTags(ctx context.Context, taskDef string) map[string]stri
 
 // runningTags is image name -> tag for everything running now (empty on a fresh stack).
 func (a *App) runningTags(ctx context.Context, outs map[string]tfOutput) map[string]string {
-	cluster, booking, mon := str(outs, "cluster_name"), str(outs, "service_name"), str(outs, "monitoring_service_name")
+	cluster, booking, mon, adm := str(outs, "cluster_name"), str(outs, "service_name"), str(outs, "monitoring_service_name"), str(outs, "admitter_service_name")
 	tags := map[string]string{}
 	if cluster == "" || booking == "" {
 		return tags
 	}
 	names := []string{booking}
-	if mon != "" {
-		names = append(names, mon)
+	for _, n := range []string{mon, adm} {
+		if n != "" {
+			names = append(names, n)
+		}
 	}
 	svcs, err := a.describeServices(ctx, cluster, names...)
 	if err != nil {
@@ -214,6 +228,11 @@ func (a *App) runningTags(ctx context.Context, outs map[string]tfOutput) map[str
 	if s, ok := svcs[mon]; ok {
 		for name, t := range a.containerTags(ctx, s.TaskDef) {
 			tags[name] = t
+		}
+	}
+	if s, ok := svcs[adm]; ok {
+		if t := a.containerTags(ctx, s.TaskDef)["admitter"]; t != "" && t != "none" {
+			tags["admitter"] = t
 		}
 	}
 	return tags
