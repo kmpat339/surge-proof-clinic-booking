@@ -43,8 +43,8 @@ Remove-Item env:PG_URL
 
 # 4. Results and figures (pip install matplotlib for the figures)
 .\raft\scripts\exp\remote-exp.ps1 -Fetch
-python raft\scripts\exp\analyze.py results\<stamp>
-python raft\scripts\exp\cost-model.py --results results\<stamp> --rejected 0.9
+python raft\scripts\exp\analyze.py raft\results\<stamp>
+python raft\scripts\exp\cost-model.py --results raft\results\<stamp> --rejected 0.9
 ```
 
 The bash launcher `remote-exp.sh` takes the same arguments (`--log`, `--fetch`).
@@ -65,7 +65,7 @@ The escrow and clock experiments run in-process, on Windows too:
 
 ```powershell
 .\raft\scripts\exp\run-local.ps1
-python raft\scripts\exp\analyze.py results\local
+python raft\scripts\exp\analyze.py raft\results\local
 ```
 
 The AWS phases also run against a local 3-node cluster on Linux/macOS/WSL.

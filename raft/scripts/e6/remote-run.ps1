@@ -6,7 +6,7 @@
 #   $env:PG_URL = terraform -chdir=raft/deploy/terraform output -raw aurora_url
 #   $env:PG_NAME = "aurora"; $env:PG_COST = "0.146"; .\raft\scripts\e6\remote-run.ps1 steady
 #   .\raft\scripts\e6\remote-run.ps1 -Log        # the running matrix's log
-#   .\raft\scripts\e6\remote-run.ps1 -Fetch      # results to .\results\
+#   .\raft\scripts\e6\remote-run.ps1 -Fetch      # results to .\raft\results\
 param([switch]$Log, [switch]$Fetch, [Parameter(ValueFromRemainingArguments = $true)][string[]]$Phases)
 $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path "$PSScriptRoot\..\..\..").Path
@@ -34,7 +34,7 @@ function Invoke-Ssm([string]$Command) {
 }
 
 if ($Log) { Invoke-Ssm 'tail -n 60 "$(ls -t /results/e6-*.log | head -1)"'; return }
-if ($Fetch) { aws s3 sync "s3://$Bucket/" (Join-Path $Root "results") --exclude "scripts/*"; return }
+if ($Fetch) { aws s3 sync "s3://$Bucket/" (Join-Path $Root "raft\results") --exclude "scripts/*"; return }
 
 aws s3 cp (Join-Path $Root "raft\scripts\e6\run-e6.sh") "s3://$Bucket/scripts/run-e6.sh" --only-show-errors
 $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmss")

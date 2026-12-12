@@ -2,7 +2,7 @@
 """Turn a directory of loadgen JSON reports into one CSV (and a Markdown table)
 for the E6 write-up.
 
-    python3 raft/scripts/e6/summarize.py results/20261212-140000 > summary.md
+    python3 raft/scripts/e6/summarize.py raft/results/20261212-140000 > summary.md
 
 Writes summary.csv next to the reports: one row per run and stage with
 throughput, latencies, holds/bookings per second, error rate and (when priced)

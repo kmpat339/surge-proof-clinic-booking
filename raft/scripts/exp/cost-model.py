@@ -4,7 +4,7 @@ the Raft store and the managed databases. Analytic (prices x traffic), with
 the capacity limits measured in E7 marked when a results directory is given.
 
     python raft/scripts/exp/cost-model.py                          # defaults below
-    python raft/scripts/exp/cost-model.py --results results/<stamp> --rejected 0.9 --window-hours 4
+    python raft/scripts/exp/cost-model.py --results raft/results/<stamp> --rejected 0.9 --window-hours 4
 
 Every assumption is a flag and is printed with the results. Prices: us-east-1
 list prices (DynamoDB on-demand after the Nov 2024 cut). Writes summary-cost.csv
