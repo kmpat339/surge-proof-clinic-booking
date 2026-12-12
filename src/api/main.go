@@ -123,7 +123,7 @@ func newRouter(s *server, logger *slog.Logger) *gin.Engine {
 	// if waiting room is on
 	if s.wr != nil {
 		r.POST("/join", s.wr.join)
-		r.GET("/join", s.wr.status)
+		r.GET("/status", s.wr.status)
 		holds.Use(s.wr.requireAdmitted)
 	}
 	holds.POST("", s.hold)
