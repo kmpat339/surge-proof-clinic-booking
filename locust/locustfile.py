@@ -148,12 +148,11 @@ class WaitingPatient(Patient):
         # every new patient starts outside the line
         self.ticket = None
 
-    @task
-    def act(self):
+    def browse(self):
+        # a new patient waits in line before its first action
         if self.ticket is None:
             self.wait_in_line()
-        # admitted
-        super().act()
+        super().browse()
 
     def wait_in_line(self):
         joined = time.time()
