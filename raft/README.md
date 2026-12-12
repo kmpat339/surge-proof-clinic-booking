@@ -141,9 +141,9 @@ The PostgreSQL baseline store is `src/slotstore/pgstore`.
 
 ```powershell
 .\raft\scripts\local\start-cluster.ps1 -Clean
-.\loadgen.exe seed -target raft -nodes 127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003 -workload demo
+.\raft\bin\loadgen.exe seed -target raft -nodes 127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003 -workload demo
 $env:STORE_BACKEND="raft"; $env:RAFT_NODES="127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003"; go run ./src/api
-.\loadgen.exe run -target raft -nodes 127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003 -workload concentrated -seed-first -workers 32,64 -stage 15s
+.\raft\bin\loadgen.exe run -target raft -nodes 127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003 -workload concentrated -seed-first -workers 32,64 -stage 15s
 .\raft\scripts\local\stop-cluster.ps1
 ```
 
@@ -167,8 +167,8 @@ terraform init && terraform apply
 ../../scripts/e6/push-images.sh                 # build + push (arm64 by default)
 ../../scripts/e6/ablate.sh --reset              # nodes pull the new images
 ../../scripts/e6/remote-run.sh steady surge faults
-aws s3 sync s3://$(terraform output -raw results_bucket)/ ../../../results/
-python3 ../../scripts/e6/summarize.py ../../../results/<stamp>
+aws s3 sync s3://$(terraform output -raw results_bucket)/ ../../results/
+python3 ../../scripts/e6/summarize.py ../../results/<stamp>
 terraform destroy                               # stop paying
 ```
 

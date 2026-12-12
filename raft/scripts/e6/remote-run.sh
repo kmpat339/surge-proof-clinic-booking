@@ -20,4 +20,4 @@ CID=$(aws ssm send-command --region "$REGION" --instance-ids "$LG" --document-na
   --query Command.CommandId --output text)
 echo "started on $LG (command $CID). Follow it with:"
 echo "  aws ssm get-command-invocation --region $REGION --command-id $CID --instance-id $LG --query StandardOutputContent --output text"
-echo "results land in s3://$BUCKET/<stamp>/ ; fetch them with: aws s3 sync s3://$BUCKET/ results/"
+echo "results land in s3://$BUCKET/<stamp>/ ; fetch them with: aws s3 sync s3://$BUCKET/ raft/results/"

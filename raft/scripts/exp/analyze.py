@@ -2,8 +2,8 @@
 """Turn a run-exp.sh results directory into one CSV per experiment and, if
 matplotlib is installed, the report's figures.
 
-    python raft/scripts/exp/analyze.py results/20261212-140000
-    python raft/scripts/exp/analyze.py results/20261212-140000 results/local   # each dir on its own
+    python raft/scripts/exp/analyze.py raft/results/20261212-140000
+    python raft/scripts/exp/analyze.py raft/results/20261212-140000 raft/results/local   # each dir on its own
 
 Writes into each directory: summary-<experiment>.csv and fig-<experiment>.png
 (ratio, surge, gray, failover, jitter, catchup, batch, snapshot, multiraft,

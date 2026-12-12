@@ -8,7 +8,7 @@
 #   PG_URL="$(terraform -chdir=raft/deploy/terraform output -raw aurora_url)" PG_NAME=aurora PG_COST=0.146 \
 #     raft/scripts/exp/remote-exp.sh ratio
 #   raft/scripts/exp/remote-exp.sh --log                       # the running experiment's log
-#   raft/scripts/exp/remote-exp.sh --fetch                     # copy every result to ./results/
+#   raft/scripts/exp/remote-exp.sh --fetch                     # copy every result to ./raft/results/
 #
 # Any tuning variable from run-exp.sh's header (RATIOS="1 10 50", FO_TRIALS=100,
 # GRAY_FAULTS=..., REPS=3...) is passed through when set.
@@ -31,7 +31,7 @@ ssm() { # command -> output (waits)
 # shellcheck disable=SC2016 # the --log command expands on the load generator
 case ${1:-} in
   --log) ssm 'tail -n 60 "$(ls -t /results/exp-*.log | head -1)"'; exit ;;
-  --fetch) mkdir -p "$ROOT/results"; aws s3 sync "s3://$BUCKET/" "$ROOT/results/" --exclude 'scripts/*'; echo "results in $ROOT/results/"; exit ;;
+  --fetch) mkdir -p "$ROOT/raft/results"; aws s3 sync "s3://$BUCKET/" "$ROOT/raft/results/" --exclude 'scripts/*'; echo "results in $ROOT/raft/results/"; exit ;;
 esac
 
 STAMP=$(date -u +%Y%m%d-%H%M%S)
@@ -50,4 +50,4 @@ systemd-run --unit=exp-$STAMP --collect --quiet --setenv=HOME=/root /bin/bash -c
 ssm "$CMD"
 echo "experiments $* started on $LG; results: s3://$BUCKET/$STAMP/"
 echo "  follow:  raft/scripts/exp/remote-exp.sh --log"
-echo "  fetch:   raft/scripts/exp/remote-exp.sh --fetch   then   python raft/scripts/exp/analyze.py results/$STAMP"
+echo "  fetch:   raft/scripts/exp/remote-exp.sh --fetch   then   python raft/scripts/exp/analyze.py raft/results/$STAMP"

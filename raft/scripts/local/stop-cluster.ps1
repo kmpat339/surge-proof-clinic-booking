@@ -3,7 +3,7 @@
 param([switch]$Quiet)
 $root = Resolve-Path "$PSScriptRoot\..\..\.."
 foreach ($i in 1..3) {
-    $pidFile = Join-Path $root "logs\n$i.pid"
+    $pidFile = Join-Path $root "raft\logs\n$i.pid"
     if (Test-Path $pidFile) {
         $id = Get-Content $pidFile
         Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
