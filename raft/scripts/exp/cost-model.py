@@ -45,20 +45,39 @@ def per_request_dynamo(precheck):
     return a.dynamo_write / 1e6 + ok * a.dynamo_write / 1e6
 
 
-capacity = {}
+# E7 measures hold decisions/s at one offered rate. That is the backend's
+# capacity only where it was saturated (errors at that rate); a backend that
+# kept up only shows it can do at least that much, so its flag value stands.
+measured, saturated = {}, set()
 if a.results and os.path.exists(os.path.join(a.results, "summary-ratio.csv")):
     with open(os.path.join(a.results, "summary-ratio.csv")) as f:
         for r in csv.DictReader(f):
-            capacity[r["backend"]] = max(capacity.get(r["backend"], 0), float(r["hold_decisions_s"] or 0))
+            b = r["backend"]
+            measured[b] = max(measured.get(b, 0), float(r["hold_decisions_s"] or 0))
+            if float(r.get("error_rate") or 0) > 0.01:
+                saturated.add(b)
+
+
+def capacity(backends, default):
+    vals = [measured[b] for b in backends if b in measured]
+    if not vals:
+        return default
+    m = max(vals)
+    return m if any(b in saturated for b in backends) else max(m, default)
+
 
 # Capacity per option (hold attempts/s); above it the option cannot carry the
 # load at all, so it gets no price.
-cap = {"raft (always on)": capacity.get("raft", a.raft_max), "raft (scheduled windows)": capacity.get("raft", a.raft_max),
-       "dynamodb on-demand": capacity.get("dynamodb", a.dynamo_max or float("inf")),
-       "dynamodb on-demand + precheck": capacity.get("dynamodb-precheck", a.dynamo_max or float("inf")),
-       "dynamodb provisioned (sized for the rate)": capacity.get("dynamodb", a.dynamo_max or float("inf")),
-       "aurora provisioned": max([v for k, v in capacity.items() if k in ("aurora", "rds", "postgres")] or [a.aurora_max]),
-       "aurora serverless v2": a.max_acu * a.req_per_acu}
+inf = float("inf")
+cap = {"raft (always on)": capacity(["raft"], a.raft_max), "raft (scheduled windows)": capacity(["raft"], a.raft_max),
+       "dynamodb on-demand": capacity(["dynamodb"], a.dynamo_max or inf),
+       "dynamodb on-demand + precheck": capacity(["dynamodb-precheck"], a.dynamo_max or inf),
+       "dynamodb provisioned (sized for the rate)": capacity(["dynamodb"], a.dynamo_max or inf),
+       "aurora provisioned": capacity(["aurora", "rds", "postgres"], a.aurora_max),
+       # More ACUs do not lift a hot clinic's row-lock limit: where E7 saw
+       # Postgres saturate on one clinic, that limit applies here too.
+       "aurora serverless v2": min(a.max_acu * a.req_per_acu,
+                                   capacity(["aurora", "rds", "postgres"], inf))}
 
 rows = []
 for traffic in ("24/7", f"{a.window_hours:g} h/day windows"):
@@ -89,7 +108,8 @@ with open(os.path.join(out, "summary-cost.csv"), "w", newline="") as f:
     w.writeheader()
     w.writerows(rows)
 print("assumptions:", {k: v for k, v in vars(a).items() if k != "results"})
-print("measured capacity (hold decisions/s, E7):", capacity or "none given")
+print("measured hold decisions/s (E7):", measured or "none given", "| saturated:", sorted(saturated) or "none")
+print("capacity used (hold attempts/s):", {k: v for k, v in cap.items()})
 for traffic in dict.fromkeys(r["traffic"] for r in rows):
     print(f"\nbreak-even, {traffic}: lowest rate at which each Raft variant is cheapest of all")
     for raft in ("raft (always on)",) + (() if traffic == "24/7" else ("raft (scheduled windows)",)):
@@ -112,7 +132,9 @@ if plt:
         for name in dict.fromkeys(r["option"] for r in rows):
             pts = [r for r in rows if r["traffic"] == traffic and r["option"] == name and r["usd_per_m_bookings"] != ""]
             ax.plot([r["req_s"] for r in pts], [r["usd_per_m_bookings"] for r in pts], "--" if "raft" in name else "-", label=name)
-        for b, c in capacity.items():
+        limits = {b: measured[b] for b in sorted(saturated)}
+        limits["raft"] = cap["raft (always on)"]
+        for b, c in limits.items():
             ax.axvline(c, color="gray", lw=.5)
             ax.text(c, ax.get_ylim()[0] if ax.get_ylim()[0] > 0 else 1e-3, f" {b} max", rotation=90, fontsize=7, va="bottom")
         ax.set_xscale("log"); ax.set_yscale("log"); ax.grid(alpha=.3)
