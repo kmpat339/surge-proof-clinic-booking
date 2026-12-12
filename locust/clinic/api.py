@@ -86,6 +86,10 @@ def call(user, op, method, path, name, payload=None, key=None, fields=None, extr
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Idempotency-Key"] = key
+    # an admitted waiting room patient sends its ticket with every request
+    ticket = getattr(user, "ticker", None)
+    if ticket:
+        headers["X-ticket"] = ticket
     data = json.dumps(payload) if payload is not None else None
 
     start = time.time_ns()

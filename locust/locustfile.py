@@ -18,6 +18,7 @@ import itertools
 import os
 import random
 import uuid
+import time
 
 from locust import FastHttpUser, between, events, task
 
@@ -137,6 +138,41 @@ class Browser(_Base):
         clinic, appt_type = pick_clinic_and_type()
         api.list_open(self, clinic, appt_type)
 
+
+class WaitingPatient(Patient):
+    """
+    for e4. joins the waiting room and waits until admitted. then books like a patient
+    """
+    def new_patient(self):
+        super().new_patient()
+        # every new patient starts outside the line
+        self.ticket = None
+
+    @task
+    def act(self):
+        if self.ticket is None:
+            self.wait_in_line()
+        # admitted
+        super().act()
+
+    def wait_in_line(self):
+        joined = time.time()
+        # join the line and get a ticket
+        r = self.client.post("/join", name="POST /join")
+        self.ticket = r.json()["ticket"]
+        # check once a second until admitted
+        while not self.client.get(f"/status?ticket={self.ticket}", name="GET /status").json()["admitted"]:
+            time.sleep(1)
+
+        # record the wait as a row in the locust stats
+        self.environment.events.request.fire(
+            request_type="WAIT", 
+            name="time in waiting room",
+            response_time=(time.time() - joined) * 1000,
+            response_length=0,
+            exception=None,
+            context={},
+        )
 
 # The load shape, if any. Locust uses the one LoadTestShape class defined in this file.
 _shape = shapes.pick(os.environ.get("SHAPE", ""))
