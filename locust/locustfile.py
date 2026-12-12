@@ -99,8 +99,8 @@ class Patient(_Base):
                 self.confirm()
             else:
                 self.release()
-        elif self.seen and random.random() < HOLD / (BROWSE + HOLD):
-            self.hold()  # 15 in 85 of the actions without a hold
+        elif CFG.skip_browse or (self.seen and random.random() < HOLD / (BROWSE + HOLD)):
+            self.hold()  # 15 in 85 of the actions without a hold (all of them with SKIP_BROWSE=1)
         else:
             self.browse()
 
@@ -110,7 +110,12 @@ class Patient(_Base):
         self.seen = (clinic, appt_type, [s["slot_id"] for s in slots])
 
     def hold(self):
-        clinic, appt_type, ids = self.seen
+        if CFG.skip_browse:
+            # E2 "holds only": no list first, click any seeded slot of the rushed clinic and type
+            clinic, appt_type = pick_clinic_and_type()
+            ids = config.seed_slot_ids(CFG.seed_slots_per_type, appt_type, CFG.seed_types)
+        else:
+            clinic, appt_type, ids = self.seen
         if not ids:
             # nothing open (a concentrated rush): click a slot that was open a moment ago,
             # which keeps the contention on the store instead of the run going quiet

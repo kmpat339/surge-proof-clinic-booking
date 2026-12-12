@@ -152,10 +152,11 @@ rush() {
 
       # the rush: nobody before the spike (BASE=0), then PEAK patients arrive almost
       # at once (RATE 1000/s), no pauses, and nearly every action is a hold
-      # (MIX = browse,hold,confirm,release; a patient with a hold always confirms)
+      # (MIX = browse,hold,confirm,release; a patient with a hold always confirms).
+      # SKIP_BROWSE=1: no slot list first, every patient goes straight to a hold
       dir=$(loadtest "$name" --shape spike --workload concentrated \
         -e SPIKE_BASE=0 -e SPIKE_AT=2 -e SPIKE_PEAK="$PEAK" -e SPIKE_RATE=1000 \
-        -e SPIKE_HOLD=10 -e SPIKE_FADE=1 -e THINK_MIN=0 -e THINK_MAX=0 -e MIX=1,99,1,0)
+        -e SPIKE_HOLD=10 -e SPIKE_FADE=1 -e THINK_MIN=0 -e THINK_MAX=0 -e MIX=1,99,1,0 -e SKIP_BROWSE=1)
 
       # check before the next seed wipes the table: 0 = fine, 1 = real double-booking
       # or lost booking (a result for naive, not a script error), 2 = check broke
@@ -197,7 +198,7 @@ step() {
     seed "$slots"
     wait_until "$(next_minute)"
     dir=$(loadtest "$name" --shape step --workload concentrated \
-      -e THINK_MIN=0 -e THINK_MAX=0 -e MIX=1,99,1,0)
+      -e THINK_MIN=0 -e THINK_MAX=0 -e MIX=1,99,1,0 -e SKIP_BROWSE=1)
     [ -f "$dir/summary.json" ] || die "no summary.json in $dir"
     local win
     win=$(run_window "$dir")
