@@ -65,6 +65,7 @@ __pycache__/
 *.tfplan
 # settings and image tags written by ./setup.sh (JSON tfvars)
 *.tfvars.json
+/api
 
 # raftnode data directories from local runs
 /d1/
