@@ -1,0 +1,4 @@
+election_timeout,seconds,elections,elections_per_hour,p99_ms
+150ms,120,0,0.0,67.636
+1s,120,0,0.0,65.991
+500ms,120,0,0.0,69.18

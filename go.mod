@@ -3,10 +3,12 @@ module github.com/kmpat339/surge-proof-clinic-booking
 go 1.26.0
 
 require (
+	github.com/anishathalye/porcupine v1.3.1
 	github.com/aws/aws-sdk-go-v2 v1.49.1
 	github.com/aws/aws-sdk-go-v2/config v1.33.30
 	github.com/aws/aws-sdk-go-v2/service/dynamodb v1.75.1
 	github.com/gin-gonic/gin v1.12.0
+	github.com/lib/pq v1.12.3
 	github.com/prometheus/client_golang v1.23.2
 )
 

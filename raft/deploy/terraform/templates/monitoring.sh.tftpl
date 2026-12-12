@@ -1,0 +1,33 @@
+#!/bin/bash
+# Prometheus + Grafana (anonymous viewer) for the Raft stack. Rendered by Terraform.
+set -euxo pipefail
+dnf install -y docker
+systemctl enable --now docker
+mkdir -p /etc/prometheus /etc/grafana/provisioning/datasources
+cat > /etc/prometheus/prometheus.yml <<'PROM'
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: raft
+    static_configs:
+      - targets: [${raft_targets}]
+%{ if api_targets != "" ~}
+  - job_name: booking
+    static_configs:
+      - targets: [${api_targets}]
+%{ endif ~}
+PROM
+cat > /etc/grafana/provisioning/datasources/prometheus.yml <<'DS'
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    type: prometheus
+    url: http://localhost:9090
+    isDefault: true
+DS
+docker run -d --name prometheus --network host --restart always \
+  -v /etc/prometheus:/etc/prometheus prom/prometheus:v3.5.0 \
+  --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.retention.time=7d
+docker run -d --name grafana --network host --restart always \
+  -e GF_AUTH_ANONYMOUS_ENABLED=true -e GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer \
+  -v /etc/grafana/provisioning:/etc/grafana/provisioning grafana/grafana:11.2.0

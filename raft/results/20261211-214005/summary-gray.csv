@@ -1,0 +1,12 @@
+fault,node,p99_ms_before_median,p99_ms_during_median,p99_ms_during_worst_second,min_answered_s_during,p99_ms_after_median,longest_write_gap_s,elections,leader_changes,error_rate,raftcheck
+clock-leader_5s,n1,3.59,3.41,154.7,2996,3.23,0.157,0,0,0,PASS (0 violations)
+cpu-leader_2,n1,3.73,78.66,180.1,2753,3.38,0.082,0,0,0,PASS (0 violations)
+isolate-leader,n1,3.6,4.24,159.2,2995,3.38,0.594,2,2,0,PASS (0 violations)
+lossy-leader_0.05,n1,3.62,4.06,169.6,2982,3.38,0.18,0,0,0,PASS (0 violations)
+lossy-link-follower_0.2,n1<->n2,3.62,3.72,137.3,2993,3.29,0.145,0,0,0,PASS (0 violations)
+oneway-follower,n2->n1,3.65,3.67,133.0,2977,3.47,0.146,0,0,0,PASS (0 violations)
+partial-leader,n1<->n2,3.62,3.62,142.7,2995,3.42,0.147,0,0,0,PASS (0 violations)
+slow-disk-follower_50ms,n2,3.6,3.65,169.8,2854,3.28,0.176,0,0,0,PASS (0 violations)
+slow-disk-leader_50ms,n1,3.62,4.24,159.7,2994,3.31,0.165,0,0,0,PASS (0 violations)
+slow-link-follower_100ms_20ms,n1<->n2,3.63,3.78,151.8,2884,3.53,0.165,0,0,0,PASS (0 violations)
+transfer-leader,n1,3.6,3.48,136.1,2927,3.44,0.148,2,2,0,PASS (0 violations)

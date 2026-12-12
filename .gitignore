@@ -66,3 +66,12 @@ __pycache__/
 # settings and image tags written by ./setup.sh (JSON tfvars)
 *.tfvars.json
 /api
+
+# raftnode data directories from local runs
+/d1/
+/d2/
+/d3/
+raft-data/
+
+# logs from raft/scripts/local/start-cluster.ps1
+/logs/
