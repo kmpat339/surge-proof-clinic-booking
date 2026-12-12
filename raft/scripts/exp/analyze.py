@@ -392,11 +392,54 @@ def soak(d, out):
     rows = []
     for m in range(0, int(ts[-1]["t_s"]) // 60 + 1):
         sel = [t for t in ts if m * 60 <= t["t_s"] < (m + 1) * 60]
-        if sel:
+        if len(sel) >= 30:  # leave out the last, partial minute
             rows.append({"minute": m, "answered_s": round(statistics.mean(t["answered"] for t in sel)),
                          "p99_ms_median": round(statistics.median(t["p99_ms"] for t in sel), 2),
                          "p99_ms_worst": round(max(t["p99_ms"] for t in sel), 1), "failed": int(sum(t["failed"] for t in sel))})
     write_csv(out, "soak", rows)
+    # The leader's /status, sampled once a minute: log entries not yet
+    # compacted into a snapshot (bounded = the log does not grow forever).
+    # Files are soak-HHMM (UTC), the first one about a minute into the run.
+    log, first = [], None
+    for f in sorted(glob.glob(os.path.join(d, "soak-*.status.json"))):
+        hhmm = re.findall(r"soak-(\d{2})(\d{2})\.status", os.path.basename(f))
+        lead = next((x for x in statuses(f).values() if x.get("role") == "leader"), None)
+        if not hhmm or not lead:
+            continue
+        now = int(hhmm[0][0]) * 60 + int(hhmm[0][1])
+        first = now if first is None else first
+        log.append(((now - first) % 1440 + 1, lead["last_index"] - lead.get("snapshot_index", 0), lead.get("snapshots_taken", 0)))
+    if not plt:
+        return
+    fig, axes = plt.subplots(3 if log else 2, 1, figsize=(10, 9 if log else 6.5), sharex=True)
+    mins = [t["t_s"] / 60 for t in ts]
+    ax = axes[0]
+    ax.plot(mins, [max(t["p99_ms"], 0.01) for t in ts], color="tab:blue", alpha=.25, lw=.7, label="p99, each second")
+    ax.plot([r["minute"] + .5 for r in rows], [r["p99_ms_median"] for r in rows], "o-", color="tab:blue", label="p99, median per minute")
+    ax.plot(mins, [max(t["p50_ms"], 0.01) for t in ts], color="tab:green", alpha=.6, lw=.7, label="p50, each second")
+    ax.set_yscale("log"); ax.set_ylabel("latency (ms)"); ax.legend(fontsize=8, loc="upper right")
+    ax = axes[1]
+    ax.plot(mins, [t["answered"] for t in ts], label="answered / s")
+    ax.plot(mins, [t["failed"] for t in ts], color="tab:red", label="failed / s")
+    ax.set_ylabel("requests / s"); ax.set_ylim(bottom=0); ax.legend(fontsize=8, loc="lower right")
+    if log:
+        ax = axes[2]
+        ax.plot([m for m, _, _ in log], [n for _, n, _ in log], "o-", label="log entries not yet in a snapshot")
+        ax.set_ylabel("entries"); ax.set_ylim(bottom=0); ax.legend(fontsize=8, loc="upper left")
+        ax2 = ax.twinx()
+        ax2.step([m for m, _, _ in log], [c for _, _, c in log], where="post", color="tab:gray", label="snapshots taken")
+        ax2.set_ylabel("snapshots taken"); ax2.legend(fontsize=8, loc="upper right")
+    events = [t for t in ts if t.get("event")]
+    for ax in axes:
+        ax.grid(alpha=.3)
+        for t in events:
+            ax.axvline(t["t_s"] / 60, color="tab:red", ls="--", lw=.8)
+    for t in events:
+        axes[0].text(t["t_s"] / 60, axes[0].get_ylim()[1], " " + t["event"].strip(";"), fontsize=8, va="top", color="tab:red")
+    axes[-1].set_xlabel("minutes")
+    fail = sum(r["failed"] for r in rows)
+    fig.suptitle(f"Soak: {len(rows)} min at {round(statistics.mean(r['answered_s'] for r in rows)):,} req/s, {fail:,} failed")
+    save(fig, out, "soak")
 
 
 # ---------------------------------------------------------------- local: escrow and clock
