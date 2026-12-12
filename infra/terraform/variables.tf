@@ -244,6 +244,40 @@ variable "discovery_image_tag" {
   default = "latest"
 }
 
+# ------------------------------------------------------------ waiting room (E4, Milena)
+
+# true = the admission worker runs (1 task) and the booking service gets
+# WAITING_ROOM_ENABLED=true; false = no waiting room (E4's autoscaling-only runs)
+variable "waiting_room_enabled" {
+  type    = bool
+  default = false
+}
+
+# Set by ./setup.sh deploy (images.auto.tfvars.json) once src/admitter exists
+variable "admitter_image_tag" {
+  type    = string
+  default = "none"
+}
+
+# Patients admitted per second, passed as ADMIT_RATE (empty = the worker's default)
+variable "admit_rate" {
+  type    = string
+  default = ""
+}
+
+# The opening window in ms, in which everyone who joins is admitted in random order,
+# passed as ADMIT_WINDOW_MS (empty = the worker's default)
+variable "admit_window_ms" {
+  type    = string
+  default = ""
+}
+
+# Any other env vars for the admission worker
+variable "admitter_extra_env" {
+  type    = map(string)
+  default = {}
+}
+
 # ------------------------------------------------------------ in-region load generator
 
 # Size of one Locust task (./setup.sh loadtest). One Locust process per vCPU sends roughly

@@ -30,13 +30,17 @@ func (a *App) status(ctx context.Context) error {
 
 	// services
 	cluster, booking, mon := str(outs, "cluster_name"), str(outs, "service_name"), str(outs, "monitoring_service_name")
-	svcs, err := a.describeServices(ctx, cluster, booking, mon)
+	services := []string{booking, mon}
+	if adm := str(outs, "admitter_service_name"); adm != "" {
+		services = append(services, adm)
+	}
+	svcs, err := a.describeServices(ctx, cluster, services...)
 	if err != nil {
 		return err
 	}
 	ui.Header("Services (ECS Fargate, cluster " + cluster + ")")
 	rows := [][]string{{"service", "tasks", "version", "rollout"}}
-	for _, name := range []string{booking, mon} {
+	for _, name := range services {
 		s, ok := svcs[name]
 		if !ok {
 			rows = append(rows, []string{name, sErr.Render("missing"), "", ""})
@@ -53,6 +57,12 @@ func (a *App) status(ctx context.Context) error {
 		version := tags["booking"]
 		if name == mon {
 			version = fmt.Sprintf("prometheus %s, grafana %s, discovery %s", short(tags["prometheus"]), short(tags["grafana"]), short(tags["discovery"]))
+		}
+		if strings.HasSuffix(name, "-admitter") {
+			version = tags["admitter"]
+			if s.DesiredCount == 0 {
+				version = sDim.Render("waiting room off (--set waiting_room_enabled=true)")
+			}
 		}
 		rows = append(rows, []string{
 			strings.TrimPrefix(name, a.project+"-"),

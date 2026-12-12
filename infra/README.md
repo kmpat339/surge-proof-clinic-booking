@@ -34,6 +34,7 @@ Everything for infrastructure and deployment lives in this folder; the only entr
 | `data` | DynamoDB table `clinic-slots` (`clinic_id` / `slot_id`, see [deploy contract](deploy-contract.md)), on-demand, Contributor Insights |
 | `cache` | One ElastiCache Redis 7 node (`cache.t3.micro`), private |
 | `waiting_room` | SQS standard queue (1 h retention, long polling) and a dead-letter queue |
+| `admitter` | E4's waiting-room admission worker (Milena's `src/admitter`): its own Fargate service, 1 task when `waiting_room_enabled=true`, 0 otherwise; no load balancer |
 | `loadgen` | In-region load generator: a Locust task definition (Fargate, run on demand by `./setup.sh loadtest`), its security group and log group, and the results bucket |
 | `monitoring` | Prometheus + Grafana as their own Fargate service (one task: discovery, Prometheus, Grafana), private; opened with `./setup.sh grafana` (SSM port-forward) |
 | `dashboard` | CloudWatch dashboard `clinic-booking`: ALB, ECS, DynamoDB, SQS, Redis |
@@ -98,7 +99,7 @@ Set them with `./setup.sh deploy --set NAME=VALUE` (saved in the settings file, 
 | **E1** scale-out | `autoscaling_enabled=false` (default) | `./setup.sh tasks 1`, then 2, 4, 8 |
 | **E2** double-booking | `hold_mode=naive` (or `lock`, `conditional`), `desired_count=1` or `4` | |
 | **E3** cache freshness | `extra_env=CACHE_TTL_MS=1000` etc. | |
-| **E4** flash crowd | `autoscaling_enabled=true`, optionally `autoscaling_metric=requests` `autoscaling_target=30000` | |
+| **E4** flash crowd | `autoscaling_enabled=true`, optionally `autoscaling_metric=requests` `autoscaling_target=1500`; with the waiting room: `waiting_room_enabled=true`, `admit_rate=…`, `admit_window_ms=…` | `./setup.sh loadtest --shape spike …` |
 | **E5** failure mid-rush | `health_check_interval=10` vs 30; `booking_stop_timeout=2` for a crash-like stop | `./setup.sh tasks 4`, then `./setup.sh fault` |
 | **E6** DynamoDB vs Raft | `store_backend=raft` (phase 2) | |
 
@@ -129,6 +130,8 @@ All in [`terraform/variables.tf`](terraform/variables.tf). The ones experiments 
 | `hold_mode` | `conditional` | `HOLD_MODE` for E2: `conditional`, `naive`, `lock` |
 | `booking_cpu` / `booking_memory` | 256 / 512 | Task size, same as the HW9 baselines |
 | `store_backend` | `dynamodb` | `dynamodb` or `raft` |
+| `waiting_room_enabled` | false | E4: run the admission worker (1 task) and require admission for holds |
+| `admit_rate`, `admit_window_ms` | the worker's defaults | E4: admissions per second, the random-order opening window |
 | `cache_ttl_ms` | not set | E3: slot-list cache lifetime in ms, passed as `CACHE_TTL_MS` |
 | `extra_env` | `{}` | Extra env vars for the booking container |
 | `health_check_interval` / `_unhealthy_threshold` | 30 / 2 | ALB health check (E5) |

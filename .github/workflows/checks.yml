@@ -67,6 +67,13 @@ jobs:
           for c in prometheus grafana discovery; do
             docker build --platform linux/amd64 infra/monitoring/$c
           done
+      - name: Build the admission worker image
+        run: |
+          if [ -d src/admitter ]; then
+            docker build --platform linux/amd64 -f infra/admitter/Dockerfile .
+          else
+            echo "src/admitter does not exist yet; skipping"
+          fi
       - name: Build the load generator image
         run: docker build --platform linux/amd64 locust
       - name: Check Prometheus config

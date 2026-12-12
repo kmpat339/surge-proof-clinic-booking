@@ -124,7 +124,7 @@ resource "aws_ecs_task_definition" "this" {
       essential = true
       environment = [
         { name = "CLUSTER", value = var.cluster_name },
-        { name = "TARGETS", value = "booking=${var.booking_service_name}:${var.booking_port}" },
+        { name = "TARGETS", value = join(",", concat(["booking=${var.booking_service_name}:${var.booking_port}"], var.extra_targets)) },
         { name = "OUTPUT_DIR", value = "/sd" },
         { name = "INTERVAL", value = "10s" },
       ]
