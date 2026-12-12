@@ -34,6 +34,9 @@ func (a *App) deploy(ctx context.Context) error {
 	if err := a.applySets(a.opts.sets); err != nil {
 		return err
 	}
+	if s, _ := a.loadSettings(); s["waiting_room_enabled"] == true && !a.hasAdmitter() {
+		return errors.New("waiting_room_enabled needs the admission worker, but src/admitter isn't in this checkout yet (Milena's code): pull main, or --set waiting_room_enabled=false")
+	}
 
 	log, err := a.run.Log("deploy")
 	if err != nil {
@@ -248,17 +251,21 @@ func (a *App) confirm(question string) error {
 // is rolled back by ECS's circuit breaker; that is reported as a failure.
 func (a *App) watchRollout(ctx context.Context, outs map[string]tfOutput, bookingTag string) error {
 	cluster, booking, mon, tg := str(outs, "cluster_name"), str(outs, "service_name"), str(outs, "monitoring_service_name"), str(outs, "target_group_arn")
+	services := []string{booking, mon}
+	if adm := str(outs, "admitter_service_name"); adm != "" {
+		services = append(services, adm) // 0/0 while the waiting room is off
+	}
 	live := a.ui.Live("services")
 	deadline := time.Now().Add(30 * time.Minute)
 	for {
-		svcs, err := a.describeServices(ctx, cluster, booking, mon)
+		svcs, err := a.describeServices(ctx, cluster, services...)
 		if err != nil {
 			live.Stop(false, "")
 			return err
 		}
 		doneAll := true
 		var parts []string
-		for _, name := range []string{booking, mon} {
+		for _, name := range services {
 			s, ok := svcs[name]
 			if !ok {
 				doneAll = false

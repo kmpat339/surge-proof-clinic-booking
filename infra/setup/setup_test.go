@@ -213,3 +213,22 @@ func TestLoadtestSummary(t *testing.T) {
 		}
 	}
 }
+
+func TestAdmitterImageOnlyWithItsCode(t *testing.T) {
+	a := &App{root: t.TempDir()}
+	for _, img := range a.images(false) {
+		if img.name == "admitter" {
+			t.Fatal("no src/admitter yet: the admitter image must not be built")
+		}
+	}
+	os.MkdirAll(a.path("src", "admitter"), 0o755)
+	var found bool
+	for _, img := range a.images(false) {
+		if img.name == "admitter" {
+			found = img.context == a.root && strings.HasSuffix(img.dockerfile, "infra/admitter/Dockerfile")
+		}
+	}
+	if !found {
+		t.Fatal("with src/admitter the admitter image is built from the repo root with infra/admitter/Dockerfile")
+	}
+}

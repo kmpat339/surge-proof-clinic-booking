@@ -81,6 +81,14 @@ output "grafana_admin_password" {
   sensitive = true
 }
 
+output "admitter_service_name" {
+  value = module.admitter.service_name
+}
+
+output "waiting_room_enabled" {
+  value = var.waiting_room_enabled
+}
+
 output "monitoring_service_name" {
   value = module.monitoring.service_name
 }

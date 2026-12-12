@@ -41,6 +41,7 @@ module "ecr" {
     "${var.project}-discovery",
     "${var.project}-raft-node",
     "${var.project}-loadgen",
+    "${var.project}-admitter",
   ]
 }
 
@@ -101,6 +102,8 @@ module "booking_service" {
       STORE_BACKEND          = var.store_backend
       REDIS_ADDR             = module.cache.address
       WAITING_ROOM_QUEUE_URL = module.waiting_room.queue_url
+      # E4: holds need an admission from the waiting room (the admitter service runs)
+      WAITING_ROOM_ENABLED = tostring(var.waiting_room_enabled)
     },
     # E3: the slot-list cache lifetime, only when set (the service keeps its own default otherwise)
     var.cache_ttl_ms == "" ? {} : { CACHE_TTL_MS = var.cache_ttl_ms },
@@ -140,10 +143,38 @@ module "monitoring" {
 
   booking_service_name = module.booking_service.service_name
   booking_port         = var.container_port
+  # also scraped: the admission worker (E4), when it runs
+  extra_targets = ["admitter=${module.admitter.service_name}:8080"]
 
   prometheus_image = "${module.ecr.repository_urls["${var.project}-prometheus"]}:${var.prometheus_image_tag}"
   grafana_image    = "${module.ecr.repository_urls["${var.project}-grafana"]}:${var.grafana_image_tag}"
   discovery_image  = "${module.ecr.repository_urls["${var.project}-discovery"]}:${var.discovery_image_tag}"
+}
+
+# E4: the waiting room's admission worker, one task (0 when the waiting room is off)
+module "admitter" {
+  source             = "./modules/admitter"
+  name               = var.project
+  region             = var.aws_region
+  cluster_id         = module.booking_service.cluster_id
+  private_subnet_ids = module.network.private_subnet_ids
+  security_group_ids = [module.network.booking_security_group_id]
+  image              = "${module.ecr.repository_urls["${var.project}-admitter"]}:${var.admitter_image_tag}"
+  role_arn           = data.aws_iam_role.lab_role.arn
+  log_retention_days = var.log_retention_days
+  enabled            = var.waiting_room_enabled
+
+  environment = merge(
+    {
+      PORT                   = "8080"
+      AWS_REGION             = var.aws_region
+      REDIS_ADDR             = module.cache.address
+      WAITING_ROOM_QUEUE_URL = module.waiting_room.queue_url
+    },
+    var.admit_rate == "" ? {} : { ADMIT_RATE = var.admit_rate },
+    var.admit_window_ms == "" ? {} : { ADMIT_WINDOW_MS = var.admit_window_ms },
+    var.admitter_extra_env,
+  )
 }
 
 module "loadgen" {
