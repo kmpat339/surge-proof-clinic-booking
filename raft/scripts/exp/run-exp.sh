@@ -19,16 +19,19 @@
 #   catchup    E11 a follower cut off for 10 s / 60 s / 5 min, then healed
 #   batch      E12 max batch size vs the latency-throughput curve (label the
 #                  disk with DISK=nvme|gp3 and run it on both deployments);
-#                  BATCH_SLOTS (default 2,000,000) slots so it stays write-heavy
+#                  BATCH_SLOTS (default 1,000,000) slots so it stays write-heavy
 #   snapshot   E13 snapshot pauses vs state-machine size
 #   multiraft  E14 1 vs 3 Raft groups with one leader per machine
-#                  (MR_SLOTS per clinic x 1000 clinics, default 3,000,000 slots)
+#                  (MR_SLOTS per clinic x 1000 clinics, default 1,000,000 slots)
 #   soak           long run (SOAK_MIN, default 120) with a follower killed every 15 min
-#                  (SOAK_SLOTS per clinic, default 25 per minute of soak)
+#                  (SOAK_SLOTS per clinic, default 25 per minute of soak, at most 1000)
 #
 # The slot counts are sized so the dataset is not sold out mid-run: once it
 # is, almost every request is a cheap rejection and a write-path comparison
-# (batch size, number of groups) shows nothing.
+# (batch size, number of groups) shows nothing. They are also capped by memory:
+# the state machine is in RAM, about 1.2 KB per slot with the log, snapshot
+# buffer and GC headroom, so a c7g.large (4 GB) holds about 1M slots; 3M got
+# raftnode OOM-killed. Raise them only on bigger nodes.
 #
 # Targets: raft always; DynamoDB when TABLE_NAME is set; Postgres when
 # DATABASE_URL is set (PG_NAME=aurora|rds labels it, PG_COST its USD/hour).
@@ -213,13 +216,13 @@ phase_catchup() {
 # ------------------------------------------------------------------ E12 batching
 phase_batch() {
   local b
-  local batches=${BATCHES:-1 16 64 2048} rates=${BATCH_RATES:-1000,5000,10000,20000,40000} disk=${DISK:-disk}
-  local slots=${BATCH_SLOTS:-2000000} stage=${BATCH_STAGE:-30}
+  local batches=${BATCHES:-1 16 64 2048} rates=${BATCH_RATES:-1000,5000,10000,20000} disk=${DISK:-disk}
+  local slots=${BATCH_SLOTS:-1000000} stage=${BATCH_STAGE:-20}
   [ "$QUICK" = 1 ] && batches="1 2048" rates=1000,4000 slots=100000
   for b in $batches; do
     local name="batch-$disk-b$b" id
     id=$(rid "$name")
-    # Seed with the default batch size (with MAX_BATCH=1 a 2M-slot seed takes
+    # Seed with the default batch size (with MAX_BATCH=1 a 1M-slot seed takes
     # minutes), then restart with the batch size under test; the log is kept.
     nodes_env && nodes_fresh
     lg seed -target raft -workload concentrated -slots "$slots" -run-id "$id" >"$OUT/$name.seed.txt" 2>&1 ||
@@ -236,7 +239,7 @@ phase_batch() {
 # ------------------------------------------------------------------ E13 snapshots
 phase_snapshot() {
   local n
-  local states=${SNAP_STATES:-100000 1000000 3000000} rate=${SNAP_RATE:-3000}
+  local states=${SNAP_STATES:-100000 1000000} rate=${SNAP_RATE:-3000}
   [ "$QUICK" = 1 ] && states="100000"
   for n in $states; do
     local name="snapshot-$n"
@@ -253,7 +256,7 @@ phase_snapshot() {
 # ------------------------------------------------------------------ E14 Multi-Raft
 phase_multiraft() {
   local g
-  local rates=${MR_RATES:-5000,10000,20000,40000,60000} slots=${MR_SLOTS:-3000} stage=${MR_STAGE:-30}
+  local rates=${MR_RATES:-5000,10000,20000,40000,60000} slots=${MR_SLOTS:-1000} stage=${MR_STAGE:-30}
   [ "$QUICK" = 1 ] && rates=2000,5000 slots=200
   for g in 1 3; do
     local name="multiraft-g$g"
@@ -271,7 +274,7 @@ phase_soak() {
   local t
   local min=${SOAK_MIN:-120} rate=${SOAK_RATE:-3000} fl=()
   [ "$QUICK" = 1 ] && min=2
-  local slots=${SOAK_SLOTS:-$(( min * 25 > 200 ? min * 25 : 200 ))}
+  local slots=${SOAK_SLOTS:-$(( min * 25 > 1000 ? 1000 : (min * 25 > 200 ? min * 25 : 200) ))}
   for t in $(seq 15 15 $((min - 1))); do fl+=(-fault "kill-follower@${t}m"); done
   nodes_fresh
   ( while sleep 60; do status_all "soak-$(date -u +%H%M)"; done ) &
