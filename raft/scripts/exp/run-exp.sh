@@ -256,14 +256,21 @@ phase_snapshot() {
 # ------------------------------------------------------------------ E14 Multi-Raft
 phase_multiraft() {
   local g
-  local rates=${MR_RATES:-5000,10000,20000,40000,60000} slots=${MR_SLOTS:-1000} stage=${MR_STAGE:-30}
+  # Write-heavy by default (MR_MIX=$MIX): a second group only adds leaders,
+  # so the comparison has to load the write path. MR_MIX=browse uses the
+  # proposal's browse-heavy mix instead (70% list reads of whole clinics,
+  # which saturate on serialisation long before the leaders do).
+  local rates=${MR_RATES:-5000,10000,15000,20000,30000} slots=${MR_SLOTS:-1000} stage=${MR_STAGE:-15}
+  local mix=${MR_MIX:-$MIX} mixarg=()
   [ "$QUICK" = 1 ] && rates=2000,5000 slots=200
+  [ "$mix" = browse ] || mixarg=(-mix "$mix")
   for g in 1 3; do
     local name="multiraft-g$g"
+    [ "$mix" = browse ] && name="multiraft-browse-g$g"
     nodes_env GROUPS="$g" && nodes_fresh
     status_all "$name.pre"
-    run "$name" -target raft -cost-hourly "$RAFT_COST" -workload spread -clinics 1000 -slots "$slots" -rates "$rates" \
-      -stage "${stage}s" -warmup "$(( stage / 4 ))s" -no-stop -seed-first -run-id "$(rid "$name")"
+    run "$name" -target raft -cost-hourly "$RAFT_COST" -workload spread -clinics 1000 -slots "$slots" "${mixarg[@]}" \
+      -rates "$rates" -stage "${stage}s" -warmup "$(( stage / 4 ))s" -no-stop -seed-first -run-id "$(rid "$name")"
     status_all "$name.post"
   done
   nodes_env && nodes_fresh
