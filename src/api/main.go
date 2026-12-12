@@ -69,7 +69,7 @@ func main() {
 	
 	wr, err := newWaitingRoom(context.Background())
 	if err != nil {
-		logger.Error("can't set up waiting room", err)
+		logger.Error("can't set up waiting room", "err", err)
 		os.Exit(1)
 	} 
 	logger.Info("waiting room", "enabled", wr != nil )
