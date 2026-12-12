@@ -156,16 +156,25 @@ class WaitingPatient(Patient):
 
     def wait_in_line(self):
         joined = time.time()
-        # join the line and get a ticket
-        r = self.client.post("/join", name="POST /join")
-        self.ticket = r.json()["ticket"]
-        # check once a second until admitted
-        while not self.client.get(f"/status?ticket={self.ticket}", name="GET /status").json()["admitted"]:
-            time.sleep(1)
+
+        # join the line. if service is too busy to answer try again
+        while self.ticket is None:
+            r = self.client.post("/join", name="POST /join")
+            if r.status_code == 201:
+                self.ticket = r.json()["ticket"]
+            else:
+                time.sleep(1)
+
+        # check every 2 s until admitted. a failed check jsut means not yet
+        while True:
+            time.sleep(2)
+            r = self.client.get(f"/status?ticket={self.ticket}", name="GET /status")
+            if r.status_code == 200 and r.json()["admitted"]:
+                break
 
         # record the wait as a row in the locust stats
         self.environment.events.request.fire(
-            request_type="WAIT", 
+            request_type="WAIT",
             name="time in waiting room",
             response_time=(time.time() - joined) * 1000,
             response_length=0,
