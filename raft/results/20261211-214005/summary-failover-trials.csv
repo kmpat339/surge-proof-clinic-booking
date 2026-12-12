@@ -1,0 +1,91 @@
+label,trial,old_leader,new_leader,old_term,new_term,leader_s,writes_resumed_s,client_gap_s,error
+150ms,1,n1,n2,3,4,0.1576,0.1571,0.1592,
+150ms,2,n1,n2,5,6,0.2113,0.2109,0.2121,
+150ms,3,n1,n3,7,8,0.1605,0.1587,0.1594,
+150ms,4,n1,n3,9,10,0.1822,0.1799,0.1800,
+150ms,5,n1,n2,11,12,0.2676,0.2711,0.2726,
+150ms,6,n1,n2,13,14,0.2130,0.2124,0.2136,
+150ms,7,n1,n2,15,16,0.1866,0.1837,0.1851,
+150ms,8,n1,n2,17,18,0.1660,0.1607,0.1612,
+150ms,9,n1,n2,19,20,0.2324,0.2273,0.2287,
+150ms,10,n1,n2,21,22,0.2307,0.2299,0.2309,
+150ms,11,n1,n2,23,24,0.2742,0.2694,0.2699,
+150ms,12,,,0,0,-1.0000,-1.0000,-1.0000,"cluster not healthy (all nodes up, a leader, followers caught up) within the timeout"
+150ms,13,n1,n2,25,26,0.2882,0.2865,0.2876,
+150ms,14,,,0,0,-1.0000,-1.0000,-1.0000,"cluster not healthy (all nodes up, a leader, followers caught up) within the timeout"
+150ms,15,n1,n2,27,28,0.1973,0.1975,0.1986,
+150ms,16,,,0,0,-1.0000,-1.0000,-1.0000,"cluster not healthy (all nodes up, a leader, followers caught up) within the timeout"
+150ms,17,n1,n3,29,30,0.1616,0.1581,0.1581,
+150ms,18,,,0,0,-1.0000,-1.0000,-1.0000,"cluster not healthy (all nodes up, a leader, followers caught up) within the timeout"
+150ms,19,n1,n2,31,32,0.1789,0.1781,0.1795,
+150ms,20,,,0,0,-1.0000,-1.0000,-1.0000,"cluster not healthy (all nodes up, a leader, followers caught up) within the timeout"
+150ms,21,n1,n3,33,34,0.2000,0.1970,0.1983,
+150ms,22,,,0,0,-1.0000,-1.0000,-1.0000,"cluster not healthy (all nodes up, a leader, followers caught up) within the timeout"
+150ms,23,n1,n2,35,36,0.1795,0.1748,0.1754,
+150ms,24,,,0,0,-1.0000,-1.0000,-1.0000,"cluster not healthy (all nodes up, a leader, followers caught up) within the timeout"
+150ms,25,n1,n3,37,38,0.1599,0.1615,0.1627,
+150ms,26,,,0,0,-1.0000,-1.0000,-1.0000,"cluster not healthy (all nodes up, a leader, followers caught up) within the timeout"
+150ms,27,n1,n3,39,40,0.2888,0.2854,0.2859,
+150ms,28,,,0,0,-1.0000,-1.0000,-1.0000,"cluster not healthy (all nodes up, a leader, followers caught up) within the timeout"
+150ms,29,n1,n2,41,42,0.1903,0.1868,0.1879,
+150ms,30,,,0,0,-1.0000,-1.0000,-1.0000,"cluster not healthy (all nodes up, a leader, followers caught up) within the timeout"
+1s,1,n1,n2,86,87,1.2810,1.2778,1.2799,
+1s,2,n1,n3,88,89,1.5421,1.5424,1.5430,
+1s,3,n1,n2,90,91,1.7385,1.7357,1.7360,
+1s,4,n1,n3,92,93,1.0177,1.0147,1.0157,
+1s,5,n1,n2,94,95,1.5793,1.5752,1.5761,
+1s,6,n1,n3,96,97,1.2127,1.2116,1.2134,
+1s,7,n1,n3,98,99,1.2535,1.2528,1.2543,
+1s,8,n1,n2,100,101,1.2367,1.2380,1.2396,
+1s,9,n1,n3,102,103,1.4627,1.4630,1.4644,
+1s,10,n1,n2,104,105,1.5506,1.5455,1.5461,
+1s,11,n1,n3,106,107,1.4583,1.4578,1.4593,
+1s,12,n1,n3,108,109,1.0547,1.0492,1.0506,
+1s,13,n1,n3,110,111,1.1539,1.1506,1.1519,
+1s,14,n1,n3,112,113,1.6362,1.6322,1.6333,
+1s,15,n1,n3,114,115,1.6054,1.6045,1.6055,
+1s,16,n1,n3,116,117,1.4911,1.4876,1.4888,
+1s,17,n1,n2,118,119,1.2418,1.2378,1.2383,
+1s,18,n1,n3,120,121,1.0400,1.0381,1.0384,
+1s,19,n1,n3,122,123,1.2115,1.2091,1.2098,
+1s,20,n1,n3,124,125,1.1731,1.1720,1.1733,
+1s,21,n1,n3,126,127,1.1223,1.1175,1.1190,
+1s,22,n1,n2,128,129,1.4589,1.4554,1.4562,
+1s,23,n1,n2,130,131,1.1445,1.1454,1.1454,
+1s,24,n1,n3,132,133,1.1761,1.1727,1.1741,
+1s,25,n1,n3,134,135,1.0091,1.0074,1.0086,
+1s,26,n1,n3,136,137,1.2240,1.2233,1.2236,
+1s,27,n1,n2,138,139,1.4662,1.4625,1.4638,
+1s,28,n1,n3,140,141,1.1016,1.0990,1.1002,
+1s,29,n1,n2,142,143,1.7049,1.7020,1.7035,
+1s,30,n1,n3,144,145,1.5154,1.5097,1.5103,
+500ms,1,n1,n3,45,46,0.7922,0.7889,0.7907,
+500ms,2,n1,n2,47,48,0.6195,0.6171,0.6187,
+500ms,3,n1,n2,49,50,0.8152,0.8166,0.8167,
+500ms,4,n1,n3,51,52,0.8645,0.8595,0.8599,
+500ms,5,n1,n3,53,54,0.6387,0.6379,0.6388,
+500ms,6,n1,n3,55,56,0.6825,0.6791,0.6791,
+500ms,7,n1,n3,57,58,0.5716,0.5679,0.5685,
+500ms,8,n1,n2,59,60,0.6476,0.6450,0.6507,
+500ms,9,n1,n2,61,62,0.5236,0.5221,0.5234,
+500ms,10,n1,n3,63,64,0.7484,0.7496,0.7554,
+500ms,11,n1,n2,65,66,0.6291,0.6305,0.6311,
+500ms,12,,,0,0,-1.0000,-1.0000,-1.0000,"cluster not healthy (all nodes up, a leader, followers caught up) within the timeout"
+500ms,13,n1,n2,67,68,0.6606,0.6614,0.6628,
+500ms,14,,,0,0,-1.0000,-1.0000,-1.0000,"cluster not healthy (all nodes up, a leader, followers caught up) within the timeout"
+500ms,15,n1,n3,69,70,0.6274,0.6253,0.6263,
+500ms,16,,,0,0,-1.0000,-1.0000,-1.0000,"cluster not healthy (all nodes up, a leader, followers caught up) within the timeout"
+500ms,17,n1,n3,71,72,0.7598,0.7592,0.7605,
+500ms,18,,,0,0,-1.0000,-1.0000,-1.0000,"cluster not healthy (all nodes up, a leader, followers caught up) within the timeout"
+500ms,19,n1,n3,73,74,0.6047,0.6049,0.6053,
+500ms,20,,,0,0,-1.0000,-1.0000,-1.0000,"cluster not healthy (all nodes up, a leader, followers caught up) within the timeout"
+500ms,21,n1,n2,75,76,0.6533,0.6503,0.6508,
+500ms,22,,,0,0,-1.0000,-1.0000,-1.0000,"cluster not healthy (all nodes up, a leader, followers caught up) within the timeout"
+500ms,23,n1,n3,77,78,0.5859,0.5798,0.5854,
+500ms,24,,,0,0,-1.0000,-1.0000,-1.0000,"cluster not healthy (all nodes up, a leader, followers caught up) within the timeout"
+500ms,25,n1,n3,79,80,0.5740,0.5739,0.5751,
+500ms,26,,,0,0,-1.0000,-1.0000,-1.0000,"cluster not healthy (all nodes up, a leader, followers caught up) within the timeout"
+500ms,27,n1,n3,81,82,0.5662,0.5658,0.5659,
+500ms,28,,,0,0,-1.0000,-1.0000,-1.0000,"cluster not healthy (all nodes up, a leader, followers caught up) within the timeout"
+500ms,29,n1,n2,83,84,0.5961,0.5929,0.5936,
+500ms,30,,,0,0,-1.0000,-1.0000,-1.0000,"cluster not healthy (all nodes up, a leader, followers caught up) within the timeout"
