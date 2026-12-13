@@ -194,16 +194,21 @@ func (a *App) deployVars(ctx context.Context, outs map[string]tfOutput, running 
 	if v, ok := settings["desired_count"].(float64); ok && v >= 1 {
 		count = int(v)
 	}
+	// The rollout runs at the running count or, once applyDesiredCount has run, at the
+	// saved one. Size max% for the smaller: 120% fits 5 tasks (6) but not 4 (4.8 -> 4,
+	// no room for a new task, and the rollout waits forever).
+	smallest := count
 	if running {
 		if svcs, err := a.describeServices(ctx, str(outs, "cluster_name"), str(outs, "service_name")); err == nil {
 			if s, ok := svcs[str(outs, "service_name")]; ok && s.DesiredCount >= 1 {
 				count = s.DesiredCount
+				smallest = min(smallest, count)
 			}
 		}
 	}
 	maxPercent := 200
 	if !a.opts.fast {
-		maxPercent = min(200, 100+(100+count-1)/count)
+		maxPercent = min(200, 100+(100+smallest-1)/smallest)
 	}
 	vars := []string{"-var", fmt.Sprintf("deployment_max_percent=%d", maxPercent)}
 

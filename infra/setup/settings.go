@@ -50,6 +50,8 @@ var schema = []setting{
 	{Name: "allowed_cidrs", Kind: "list", Default: "0.0.0.0/0", Help: "Who can reach the booking API on port 80"},
 	{Name: "booking_cpu", Kind: "number", Default: "256", Help: "Task CPU units (256 = 0.25 vCPU, same as the HW9 baselines)"},
 	{Name: "booking_memory", Kind: "number", Default: "512", Help: "Task memory in MiB"},
+	{Name: "loadgen_cpu", Kind: "number", Default: "2048", Help: "In-region Locust task CPU units (4096 = 4 vCPU, so 8 booking tasks aren't limited by the load generator)"},
+	{Name: "loadgen_memory", Kind: "number", Default: "4096", Help: "In-region Locust task memory in MiB (8192 with loadgen_cpu=4096)"},
 }
 
 func findSetting(name string) (setting, bool) {
