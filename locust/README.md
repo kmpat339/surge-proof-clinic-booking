@@ -52,6 +52,7 @@ Every run goes to `results/local/<name>-<UTC>/` (gitignored):
 | `--workload` | `spread` | `spread`: random clinic and type. `concentrated`: everyone on `clinic-1` `covid-vaccine` (the 2021 rush); when no slot is open, patients keep clicking ones that were, so contention stays on the store |
 | `SEED_CLINICS`, `SEED_SLOTS_PER_TYPE`, `SEED_TYPES` | from the last `./setup.sh seed` | the slot table's size; `run.sh` reads it from `.clinic/seed.json`, so it always matches. Without a seed: 3, 8, `covid-vaccine,flu-shot` |
 | `HISTORY_LIST_OPEN` | 0 | 1 = history `list` lines also carry the slot IDs returned (`open`); large at high request rates |
+| `SKIP_BROWSE` | 0 | 1 = patients never list slots: each hold picks a random seeded slot (E2's "hold requests only", so the list's size doesn't cost server CPU) |
 | `THINK_MIN`, `THINK_MAX` | 0.5, 1.5 | seconds between a user's actions; `0 0` for maximum throughput (E1) |
 | `REQUEST_TIMEOUT` | 10 | seconds before a request counts as timed out (and is retried) |
 | `MIX` | `70,15,10,5` | browse, hold, confirm, release weights |

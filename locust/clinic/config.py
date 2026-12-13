@@ -53,6 +53,10 @@ class Config:
     # where shapes write stages.csv / steps.csv / summary.json (empty = current directory)
     results_dir: str
 
+    # E2 "holds only": patients skip the slot list and hold a random seeded slot
+    # (SKIP_BROWSE=1), so a big list's JSON doesn't cost the server CPU in the rush
+    skip_browse: bool = False
+
 
 def load():
     return Config(
@@ -61,6 +65,7 @@ def load():
         seed_types=tuple(t.strip() for t in os.environ.get("SEED_TYPES", ",".join(DEFAULT_TYPES)).split(",") if t.strip())
         or tuple(DEFAULT_TYPES),
         workload=os.environ.get("WORKLOAD", "spread"),
+        skip_browse=os.environ.get("SKIP_BROWSE", "0") == "1",
         think_min=_float("THINK_MIN", 0.5),
         think_max=_float("THINK_MAX", 1.5),
         max_retries=_int("MAX_RETRIES", 3),
