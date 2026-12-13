@@ -36,6 +36,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
@@ -278,19 +279,40 @@ type lookupFunc func(ctx context.Context, clinic, slot string) (status, heldBy s
 // Output: one line per lost booking (sorted), or an error from the store.
 func lostBookings(ctx context.Context, confirmed map[string][]string, lookup lookupFunc) ([]string, error) {
 	lost := []string{} // empty, not nil, so check.json shows []
+	var (
+		mu       sync.Mutex                // guards lost and firstErr
+		firstErr error                     // the first lookup error, if any
+		wg       sync.WaitGroup            // waits for every lookup
+		slots    = make(chan struct{}, 20) // at most 20 lookups at once: one by one took ~1 s each from a laptop
+	)
 	for k, patients := range confirmed {
-		clinic, slot, _ := strings.Cut(k, "/")
-		status, heldBy, found, err := lookup(ctx, clinic, slot)
-		if err != nil {
-			return nil, err
-		}
-		for _, p := range patients {
-			if !found || status != "booked" || heldBy != p {
-				lost = append(lost, fmt.Sprintf("%s %s (table: found=%v status=%q held_by=%q)", k, p, found, status, heldBy))
+		wg.Add(1)
+		slots <- struct{}{} // take a turn (blocks while 20 are running)
+		go func(k string, patients []string) {
+			defer wg.Done()
+			defer func() { <-slots }() // give the turn back
+			clinic, slot, _ := strings.Cut(k, "/")
+			status, heldBy, found, err := lookup(ctx, clinic, slot)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				return
 			}
-		}
+			for _, p := range patients {
+				if !found || status != "booked" || heldBy != p {
+					lost = append(lost, fmt.Sprintf("%s %s (table: found=%v status=%q held_by=%q)", k, p, found, status, heldBy))
+				}
+			}
+		}(k, patients)
 	}
-	sort.Strings(lost)
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	sort.Strings(lost) // goroutines finish in any order; sorting keeps check.json stable
 	return lost, nil
 }
 
