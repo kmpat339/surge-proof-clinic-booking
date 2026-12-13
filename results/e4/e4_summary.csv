@@ -1,0 +1,3 @@
+run,list slots p50 ms,list slots p95 ms,hold p50 ms,hold p95 ms,confirm p50 ms,confirm p95 ms,confirms,failed requests,wait p50 s,wait max s
+autoscaling only,1100,3500,86,350,91,390,2537,0,0.0,0.0
+autoscaling + waiting room,15,180,24,420,21,330,642,2079,30.0,112.0

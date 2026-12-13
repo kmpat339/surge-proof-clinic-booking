@@ -1,0 +1,76 @@
+#!/bin/bash
+# Boot script for a Raft node (Amazon Linux 2023). Rendered by Terraform.
+set -euxo pipefail
+dnf install -y docker xfsprogs
+systemctl enable --now docker
+
+# The WAL disk: the first disk that is not the root disk (NVMe instance store
+# or the gp3 data volume), XFS, mounted with noatime.
+ROOT_DISK=$(lsblk -no PKNAME "$(findmnt -no SOURCE /)")
+DATA_DISK=$(lsblk -dpno NAME,TYPE | awk '$2=="disk"{print $1}' | grep -v "/dev/$ROOT_DISK" | head -1 || true)
+mkdir -p /data
+if [ -n "$DATA_DISK" ]; then
+  blkid "$DATA_DISK" || mkfs.xfs -f "$DATA_DISK"
+  mount -o noatime "$DATA_DISK" /data
+  grep -q " /data " /etc/fstab || echo "$DATA_DISK /data xfs noatime,nofail 0 2" >> /etc/fstab
+fi
+# No reordering in the kernel for NVMe: the device queues are fast enough.
+for q in /sys/block/nvme*/queue/scheduler; do echo none > "$q" || true; done
+
+# Clocks: Amazon Linux 2023's chrony already uses the Amazon Time Sync Service
+# (169.254.169.123). Leader leases only need bounded clock RATE drift.
+
+aws ecr get-login-password --region ${region} | docker login --username AWS --password-stdin ${registry}
+
+docker pull ${raft_image}
+
+# The node's settings live in /etc/raftnode.env; /etc/raftnode.env.extra holds
+# experiment overrides (E6 ablations: FAST_PATH=false, ELECTION_TIMEOUT=1s...),
+# applied by restarting with `start-raftnode` (raft/scripts/e6/ablate.sh does
+# this on every node over SSM).
+cat > /etc/raftnode.env <<ENV
+RAFT_ID=${id}
+RAFT_PEERS=${raft_peers}
+API_PEERS=${api_peers}
+HEARTBEAT=${heartbeat}
+ELECTION_TIMEOUT=${election}
+PREFERRED_LEADER=${preferred}
+ADMIN_ENDPOINTS=${admin}
+GOMEMLIMIT=${gomemlimit}MiB
+GOGC=200
+ENV
+touch /etc/raftnode.env.extra
+cat > /usr/local/bin/start-raftnode <<'START'
+#!/bin/bash
+# (Re)start the Raft node container with /etc/raftnode.env + overrides.
+# on-failure: a crashed node (E6 R1 uses /admin/crash, exit 137) restarts and
+# rejoins from its WAL, as systemd Restart=always would do.
+set -e
+docker rm -f raftnode >/dev/null 2>&1 || true
+exec docker run -d --name raftnode --network host --restart on-failure \
+  -v /data:/data --env-file /etc/raftnode.env --env-file /etc/raftnode.env.extra \
+  "$(cat /etc/raftnode.image)"
+START
+chmod +x /usr/local/bin/start-raftnode
+# stop-raftnode [--wipe]: stop the node; --wipe also deletes its log and
+# snapshots. Experiments wipe all three nodes (then start them) so every run
+# begins with a small state machine (raft/scripts/exp/run-exp.sh).
+cat > /usr/local/bin/stop-raftnode <<'STOP'
+#!/bin/bash
+docker rm -f raftnode >/dev/null 2>&1 || true
+if [ "$1" = "--wipe" ]; then rm -rf /data/* ; fi
+STOP
+chmod +x /usr/local/bin/stop-raftnode
+echo "${raft_image}" > /etc/raftnode.image
+start-raftnode
+%{ if api_on_node ~}
+
+# The booking API on the same machine (STORE_BACKEND=raft): no extra instances,
+# and its requests reach the leader without an extra hop through a balancer.
+docker pull ${api_image}
+docker run -d --name booking --network host --restart always \
+  -e STORE_BACKEND=raft \
+  -e RAFT_NODES=${raft_nodes} \
+  -e PORT=8080 \
+  ${api_image}
+%{ endif ~}

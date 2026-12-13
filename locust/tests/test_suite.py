@@ -24,6 +24,14 @@ class SeedSlots(unittest.TestCase):
         self.assertEqual(config.seed_slot_ids(4, "checkup", types)[0], "2026-12-14T11:00")  # after 2 x 4 slots
 
 
+class SkipBrowse(unittest.TestCase):
+    def test_off_by_default_on_with_1(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(config.load().skip_browse)
+        with mock.patch.dict(os.environ, {"SKIP_BROWSE": "1"}):
+            self.assertTrue(config.load().skip_browse)
+
+
 class Outcomes(unittest.TestCase):
     def test_raft_history_outcome_names(self):
         # the outcome words of raft/history, so raftcheck and Porcupine read Locust runs

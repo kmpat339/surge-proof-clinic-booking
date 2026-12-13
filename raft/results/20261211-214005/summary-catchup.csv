@@ -1,0 +1,3 @@
+outage,node,entries_behind,catch_up_s,snapshots_installed,leader_worst_p99_ms_while_catching_up
+10s,n2,30122,0.21,1,3.8
+60s,n2,126353,0.326,1,3.6

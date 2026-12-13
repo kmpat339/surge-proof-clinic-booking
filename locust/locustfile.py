@@ -18,6 +18,7 @@ import itertools
 import os
 import random
 import uuid
+import time
 
 from locust import FastHttpUser, between, events, task
 
@@ -98,8 +99,8 @@ class Patient(_Base):
                 self.confirm()
             else:
                 self.release()
-        elif self.seen and random.random() < HOLD / (BROWSE + HOLD):
-            self.hold()  # 15 in 85 of the actions without a hold
+        elif CFG.skip_browse or (self.seen and random.random() < HOLD / (BROWSE + HOLD)):
+            self.hold()  # 15 in 85 of the actions without a hold (all of them with SKIP_BROWSE=1)
         else:
             self.browse()
 
@@ -109,7 +110,12 @@ class Patient(_Base):
         self.seen = (clinic, appt_type, [s["slot_id"] for s in slots])
 
     def hold(self):
-        clinic, appt_type, ids = self.seen
+        if CFG.skip_browse:
+            # E2 "holds only": no list first, click any seeded slot of the rushed clinic and type
+            clinic, appt_type = pick_clinic_and_type()
+            ids = config.seed_slot_ids(CFG.seed_slots_per_type, appt_type, CFG.seed_types)
+        else:
+            clinic, appt_type, ids = self.seen
         if not ids:
             # nothing open (a concentrated rush): click a slot that was open a moment ago,
             # which keeps the contention on the store instead of the run going quiet
@@ -137,6 +143,49 @@ class Browser(_Base):
         clinic, appt_type = pick_clinic_and_type()
         api.list_open(self, clinic, appt_type)
 
+
+class WaitingPatient(Patient):
+    """
+    for e4. joins the waiting room and waits until admitted. then books like a patient
+    """
+    def new_patient(self):
+        super().new_patient()
+        # every new patient starts outside the line
+        self.ticket = None
+
+    def browse(self):
+        # a new patient waits in line before its first action
+        if self.ticket is None:
+            self.wait_in_line()
+        super().browse()
+
+    def wait_in_line(self):
+        joined = time.time()
+
+        # join the line. if service is too busy to answer try again
+        while self.ticket is None:
+            r = self.client.post("/join", name="POST /join")
+            if r.status_code == 201:
+                self.ticket = r.json()["ticket"]
+            else:
+                time.sleep(1)
+
+        # check every 2 s until admitted. a failed check jsut means not yet
+        while True:
+            time.sleep(2)
+            r = self.client.get(f"/status?ticket={self.ticket}", name="GET /status")
+            if r.status_code == 200 and r.json()["admitted"]:
+                break
+
+        # record the wait as a row in the locust stats
+        self.environment.events.request.fire(
+            request_type="WAIT",
+            name="time in waiting room",
+            response_time=(time.time() - joined) * 1000,
+            response_length=0,
+            exception=None,
+            context={},
+        )
 
 # The load shape, if any. Locust uses the one LoadTestShape class defined in this file.
 _shape = shapes.pick(os.environ.get("SHAPE", ""))

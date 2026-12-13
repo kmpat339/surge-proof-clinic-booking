@@ -19,14 +19,18 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/kmpat339/surge-proof-clinic-booking/raft/client"
 	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore"
 	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore/dynamostore"
 	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore/memstore"
+	"github.com/kmpat339/surge-proof-clinic-booking/src/slotstore/pgstore"
 )
 
 // server holds the one thing every handler needs: the slot store.
+// wr is nil when waiting room is off
 type server struct {
 	store slotstore.Store
+	wr	*waitingRoom
 }
 
 // holdJSON is the one JSON shape for holds: the body of POST /holds, the
@@ -63,7 +67,13 @@ func main() {
 	store, cacheMode := withCache(store, os.Getenv("REDIS_ADDR"), ttl)
 	logger.Info("slot store ready", "backend", backend, "cache", cacheMode)
 	
-	s := &server{store: store}
+	wr, err := newWaitingRoom(context.Background())
+	if err != nil {
+		logger.Error("can't set up waiting room", "err", err)
+		os.Exit(1)
+	} 
+	logger.Info("waiting room", "enabled", wr != nil )
+	s := &server{store: store, wr: wr}
 
 
 	r := newRouter(s, logger)
@@ -110,6 +120,12 @@ func newRouter(s *server, logger *slog.Logger) *gin.Engine {
 	// all hold routes live in one group, so a waiting-room check can be added
 	// in one place later with holds.Use(...)
 	holds := r.Group("/holds")
+	// if waiting room is on
+	if s.wr != nil {
+		r.POST("/join", s.wr.join)
+		r.GET("/status", s.wr.status)
+		holds.Use(s.wr.requireAdmitted)
+	}
 	holds.POST("", s.hold)
 	holds.POST("/confirm", s.confirm)
 	holds.POST("/release", s.release)
@@ -120,7 +136,9 @@ func newRouter(s *server, logger *slog.Logger) *gin.Engine {
 //   - "memory" (default when unset): in-memory demo slots, for laptops, one server only
 //   - "dynamodb": the table in TABLE_NAME (required). DYNAMODB_ENDPOINT, if set,
 //     points at DynamoDB Local instead of AWS. HOLD_MODE picks E2's hold approach
-//   - "raft": placeholder until the Raft store is wired in (E6)
+//   - "raft": the Raft store (E6); RAFT_NODES lists the nodes' API addresses
+//   - "postgres": the managed-SQL baseline (E6; Aurora/RDS PostgreSQL);
+//     DATABASE_URL is required, PG_MAX_CONNS sizes the pool (default 64)
 //
 // Output: the store, a description for the startup log, or an error.
 func newStore(ctx context.Context) (slotstore.Store, string, error) {
@@ -149,11 +167,36 @@ func newStore(ctx context.Context) (slotstore.Store, string, error) {
 		}
 		return store, "dynamodb, hold_mode=" + mode, nil
 	case "raft":
-		// placeholder: Nishit's Raft client (a slotstore.Store that talks to the
-		// Raft nodes) gets plugged in here for E6
-		return nil, "", errors.New("STORE_BACKEND=raft: Raft store not wired in yet")
+		// Nishit's Raft store (E6): a client that finds the Raft leader, follows
+		// redirects, and retries unknown outcomes with the same idempotency key.
+		// RAFT_NODES lists each node's API address, e.g. "10.0.1.10:7000,10.0.2.10:7000,10.0.3.10:7000".
+		nodes := client.ParseNodes(os.Getenv("RAFT_NODES"))
+		if len(nodes) == 0 {
+			return nil, "", errors.New("STORE_BACKEND=raft needs RAFT_NODES (the Raft nodes' API addresses, comma-separated)")
+		}
+		rc, err := client.New(client.Config{Nodes: nodes})
+		if err != nil {
+			return nil, "", err
+		}
+		return rc, "raft", nil
+	case "postgres":
+		if mode := os.Getenv("HOLD_MODE"); mode != "" && mode != "conditional" {
+			return nil, "", fmt.Errorf("HOLD_MODE=%s needs STORE_BACKEND=dynamodb", mode)
+		}
+		url := os.Getenv("DATABASE_URL")
+		if url == "" {
+			return nil, "", errors.New("STORE_BACKEND=postgres needs DATABASE_URL")
+		}
+		pg, err := pgstore.Open(url, envInt("PG_MAX_CONNS", 64))
+		if err != nil {
+			return nil, "", err
+		}
+		if err := pg.EnsureSchema(ctx); err != nil {
+			return nil, "", fmt.Errorf("postgres schema: %w", err)
+		}
+		return pg, "postgres", nil
 	default:
-		return nil, "", fmt.Errorf("unknown STORE_BACKEND %q (want memory, dynamodb or raft)", backend)
+		return nil, "", fmt.Errorf("unknown STORE_BACKEND %q (want memory, dynamodb, raft or postgres)", backend)
 	}
 }
 
@@ -279,6 +322,11 @@ func writeErr(c *gin.Context, err error) {
 		c.JSON(http.StatusConflict, gin.H{"error": "patient_has_hold"})
 	case errors.Is(err, slotstore.ErrHoldExpired):
 		c.JSON(http.StatusGone, gin.H{"error": "hold_expired"}) // 410 = it existed but is gone
+	case errors.Is(err, client.ErrUnavailable):
+		// Raft store: no majority answered in time, so the outcome is unknown.
+		// 503 = retry later (safe with the same Idempotency-Key), not a server bug.
+		c.Error(err)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "unavailable"})
 	default:
 		c.Error(err) // keep the real error for the log line
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal"})

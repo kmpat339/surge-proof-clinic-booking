@@ -6,3 +6,15 @@ experiments
 docs
 results
 *.md
+# local build and run leftovers (Terraform providers alone are ~700 MB)
+**/.terraform
+*.exe
+bin
+d1
+d2
+d3
+logs
+raft/bin
+raft/data
+raft/logs
+raft/results

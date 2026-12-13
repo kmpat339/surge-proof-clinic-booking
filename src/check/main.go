@@ -274,61 +274,45 @@ func summarize(lines []line) result {
 // lookupFunc returns a slot's status and owner from the store, or found=false.
 type lookupFunc func(ctx context.Context, clinic, slot string) (status, heldBy string, found bool, err error)
 
-// lookupWorkers is how many slots are looked up at once. One at a time, a laptop
-// spends ~25 ms per slot waiting on DynamoDB: 10,000 bookings took 5 minutes.
-const lookupWorkers = 32
-
 // lostBookings checks every confirmed booking against the store: each patient
 // told "booked" must own that slot as status booked.
 // Output: one line per lost booking (sorted), or an error from the store.
 func lostBookings(ctx context.Context, confirmed map[string][]string, lookup lookupFunc) ([]string, error) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	keys := make(chan string)
+	lost := []string{} // empty, not nil, so check.json shows []
 	var (
-		mu       sync.Mutex
-		lost     = []string{} // empty, not nil, so check.json shows []
-		firstErr error
-		wg       sync.WaitGroup
+		mu       sync.Mutex                // guards lost and firstErr
+		firstErr error                     // the first lookup error, if any
+		wg       sync.WaitGroup            // waits for every lookup
+		slots    = make(chan struct{}, 20) // at most 20 lookups at once: one by one took ~1 s each from a laptop
 	)
-	for range lookupWorkers {
+	for k, patients := range confirmed {
 		wg.Add(1)
-		go func() {
+		slots <- struct{}{} // take a turn (blocks while 20 are running)
+		go func(k string, patients []string) {
 			defer wg.Done()
-			for k := range keys {
-				clinic, slot, _ := strings.Cut(k, "/")
-				status, heldBy, found, err := lookup(ctx, clinic, slot)
-				mu.Lock()
-				if err != nil {
-					if firstErr == nil {
-						firstErr = err
-						cancel() // the remaining lookups fail fast
-					}
-				} else {
-					for _, p := range confirmed[k] {
-						if !found || status != "booked" || heldBy != p {
-							lost = append(lost, fmt.Sprintf("%s %s (table: found=%v status=%q held_by=%q)", k, p, found, status, heldBy))
-						}
-					}
+			defer func() { <-slots }() // give the turn back
+			clinic, slot, _ := strings.Cut(k, "/")
+			status, heldBy, found, err := lookup(ctx, clinic, slot)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
 				}
-				mu.Unlock()
+				return
 			}
-		}()
+			for _, p := range patients {
+				if !found || status != "booked" || heldBy != p {
+					lost = append(lost, fmt.Sprintf("%s %s (table: found=%v status=%q held_by=%q)", k, p, found, status, heldBy))
+				}
+			}
+		}(k, patients)
 	}
-	for k := range confirmed {
-		if ctx.Err() != nil {
-			break
-		}
-		keys <- k
-	}
-	close(keys)
 	wg.Wait()
-
 	if firstErr != nil {
 		return nil, firstErr
 	}
-	sort.Strings(lost)
+	sort.Strings(lost) // goroutines finish in any order; sorting keeps check.json stable
 	return lost, nil
 }
 

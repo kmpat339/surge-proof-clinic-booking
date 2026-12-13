@@ -1,0 +1,326 @@
+traffic,req_s,option,capacity_req_s,usd_month,usd_per_m_bookings
+24/7,0.1,raft (always on),40000,158.78,6041.6667
+24/7,0.1,dynamodb on-demand,1961.0,0.18,6.875
+24/7,0.1,dynamodb on-demand + precheck,4000.0,0.05,1.875
+24/7,0.1,dynamodb provisioned (sized for the rate),1961.0,0.05,1.8056
+24/7,0.1,aurora provisioned,2029.0,106.58,4055.5556
+24/7,0.1,aurora serverless v2,2029.0,0.02,0.6667
+24/7,0.178,raft (always on),40000,158.78,3397.4788
+24/7,0.178,dynamodb on-demand,1961.0,0.32,6.875
+24/7,0.178,dynamodb on-demand + precheck,4000.0,0.09,1.875
+24/7,0.178,dynamodb provisioned (sized for the rate),1961.0,0.08,1.8056
+24/7,0.178,aurora provisioned,2029.0,106.58,2280.6065
+24/7,0.178,aurora serverless v2,2029.0,0.03,0.6667
+24/7,0.316,raft (always on),40000,158.78,1910.5428
+24/7,0.316,dynamodb on-demand,1961.0,0.57,6.875
+24/7,0.316,dynamodb on-demand + precheck,4000.0,0.16,1.875
+24/7,0.316,dynamodb provisioned (sized for the rate),1961.0,0.15,1.8056
+24/7,0.316,aurora provisioned,2029.0,106.58,1282.4793
+24/7,0.316,aurora serverless v2,2029.0,0.06,0.6667
+24/7,0.562,raft (always on),40000,158.78,1074.3771
+24/7,0.562,dynamodb on-demand,1961.0,1.02,6.875
+24/7,0.562,dynamodb on-demand + precheck,4000.0,0.28,1.875
+24/7,0.562,dynamodb provisioned (sized for the rate),1961.0,0.27,1.8056
+24/7,0.562,aurora provisioned,2029.0,106.58,721.1911
+24/7,0.562,aurora serverless v2,2029.0,0.1,0.6667
+24/7,1.0,raft (always on),40000,158.78,604.1667
+24/7,1.0,dynamodb on-demand,1961.0,1.81,6.875
+24/7,1.0,dynamodb on-demand + precheck,4000.0,0.49,1.875
+24/7,1.0,dynamodb provisioned (sized for the rate),1961.0,0.47,1.8056
+24/7,1.0,aurora provisioned,2029.0,106.58,405.5556
+24/7,1.0,aurora serverless v2,2029.0,0.18,0.6667
+24/7,1.778,raft (always on),40000,158.78,339.7479
+24/7,1.778,dynamodb on-demand,1961.0,3.21,6.875
+24/7,1.778,dynamodb on-demand + precheck,4000.0,0.88,1.875
+24/7,1.778,dynamodb provisioned (sized for the rate),1961.0,0.84,1.8056
+24/7,1.778,aurora provisioned,2029.0,106.58,228.0606
+24/7,1.778,aurora serverless v2,2029.0,0.31,0.6667
+24/7,3.162,raft (always on),40000,158.78,191.0543
+24/7,3.162,dynamodb on-demand,1961.0,5.71,6.875
+24/7,3.162,dynamodb on-demand + precheck,4000.0,1.56,1.875
+24/7,3.162,dynamodb provisioned (sized for the rate),1961.0,1.5,1.8056
+24/7,3.162,aurora provisioned,2029.0,106.58,128.2479
+24/7,3.162,aurora serverless v2,2029.0,0.55,0.6667
+24/7,5.623,raft (always on),40000,158.78,107.4377
+24/7,5.623,dynamodb on-demand,1961.0,10.16,6.875
+24/7,5.623,dynamodb on-demand + precheck,4000.0,2.77,1.875
+24/7,5.623,dynamodb provisioned (sized for the rate),1961.0,2.67,1.8056
+24/7,5.623,aurora provisioned,2029.0,106.58,72.1191
+24/7,5.623,aurora serverless v2,2029.0,0.99,0.6667
+24/7,10.0,raft (always on),40000,158.78,60.4167
+24/7,10.0,dynamodb on-demand,1961.0,18.07,6.875
+24/7,10.0,dynamodb on-demand + precheck,4000.0,4.93,1.875
+24/7,10.0,dynamodb provisioned (sized for the rate),1961.0,4.75,1.8056
+24/7,10.0,aurora provisioned,2029.0,106.58,40.5556
+24/7,10.0,aurora serverless v2,2029.0,1.75,0.6667
+24/7,17.783,raft (always on),40000,158.78,33.9748
+24/7,17.783,dynamodb on-demand,1961.0,32.13,6.875
+24/7,17.783,dynamodb on-demand + precheck,4000.0,8.76,1.875
+24/7,17.783,dynamodb provisioned (sized for the rate),1961.0,8.44,1.8056
+24/7,17.783,aurora provisioned,2029.0,106.58,22.8061
+24/7,17.783,aurora serverless v2,2029.0,3.12,0.6667
+24/7,31.623,raft (always on),40000,158.78,19.1054
+24/7,31.623,dynamodb on-demand,1961.0,57.13,6.875
+24/7,31.623,dynamodb on-demand + precheck,4000.0,15.58,1.875
+24/7,31.623,dynamodb provisioned (sized for the rate),1961.0,15.01,1.8056
+24/7,31.623,aurora provisioned,2029.0,106.58,12.8248
+24/7,31.623,aurora serverless v2,2029.0,5.54,0.6667
+24/7,56.234,raft (always on),40000,158.78,10.7438
+24/7,56.234,dynamodb on-demand,1961.0,101.6,6.875
+24/7,56.234,dynamodb on-demand + precheck,4000.0,27.71,1.875
+24/7,56.234,dynamodb provisioned (sized for the rate),1961.0,26.68,1.8056
+24/7,56.234,aurora provisioned,2029.0,106.58,7.2119
+24/7,56.234,aurora serverless v2,2029.0,9.85,0.6667
+24/7,100.0,raft (always on),40000,158.78,6.0417
+24/7,100.0,dynamodb on-demand,1961.0,180.67,6.875
+24/7,100.0,dynamodb on-demand + precheck,4000.0,49.27,1.875
+24/7,100.0,dynamodb provisioned (sized for the rate),1961.0,47.45,1.8056
+24/7,100.0,aurora provisioned,2029.0,106.58,4.0556
+24/7,100.0,aurora serverless v2,2029.0,17.52,0.6667
+24/7,177.828,raft (always on),40000,158.78,3.3975
+24/7,177.828,dynamodb on-demand,1961.0,321.29,6.875
+24/7,177.828,dynamodb on-demand + precheck,4000.0,87.62,1.875
+24/7,177.828,dynamodb provisioned (sized for the rate),1961.0,84.38,1.8056
+24/7,177.828,aurora provisioned,2029.0,106.58,2.2806
+24/7,177.828,aurora serverless v2,2029.0,31.16,0.6667
+24/7,316.228,raft (always on),40000,158.78,1.9105
+24/7,316.228,dynamodb on-demand,1961.0,571.34,6.875
+24/7,316.228,dynamodb on-demand + precheck,4000.0,155.82,1.875
+24/7,316.228,dynamodb provisioned (sized for the rate),1961.0,150.05,1.8056
+24/7,316.228,aurora provisioned,2029.0,106.58,1.2825
+24/7,316.228,aurora serverless v2,2029.0,55.4,0.6667
+24/7,562.341,raft (always on),40000,158.78,1.0744
+24/7,562.341,dynamodb on-demand,1961.0,1016.01,6.875
+24/7,562.341,dynamodb on-demand + precheck,4000.0,277.09,1.875
+24/7,562.341,dynamodb provisioned (sized for the rate),1961.0,266.83,1.8056
+24/7,562.341,aurora provisioned,2029.0,106.58,0.7212
+24/7,562.341,aurora serverless v2,2029.0,98.52,0.6667
+24/7,1000.0,raft (always on),40000,158.78,0.6042
+24/7,1000.0,dynamodb on-demand,1961.0,1806.75,6.875
+24/7,1000.0,dynamodb on-demand + precheck,4000.0,492.75,1.875
+24/7,1000.0,dynamodb provisioned (sized for the rate),1961.0,474.5,1.8056
+24/7,1000.0,aurora provisioned,2029.0,106.58,0.4056
+24/7,1000.0,aurora serverless v2,2029.0,175.2,0.6667
+24/7,1778.279,raft (always on),40000,158.78,0.3397
+24/7,1778.279,dynamodb on-demand,1961.0,3212.91,6.875
+24/7,1778.279,dynamodb on-demand + precheck,4000.0,876.25,1.875
+24/7,1778.279,dynamodb provisioned (sized for the rate),1961.0,843.79,1.8056
+24/7,1778.279,aurora provisioned,2029.0,106.58,0.2281
+24/7,1778.279,aurora serverless v2,2029.0,311.55,0.6667
+24/7,3162.278,raft (always on),40000,158.78,0.1911
+24/7,3162.278,dynamodb on-demand,1961.0,,
+24/7,3162.278,dynamodb on-demand + precheck,4000.0,1558.21,1.875
+24/7,3162.278,dynamodb provisioned (sized for the rate),1961.0,,
+24/7,3162.278,aurora provisioned,2029.0,,
+24/7,3162.278,aurora serverless v2,2029.0,,
+24/7,5623.413,raft (always on),40000,158.78,0.1074
+24/7,5623.413,dynamodb on-demand,1961.0,,
+24/7,5623.413,dynamodb on-demand + precheck,4000.0,,
+24/7,5623.413,dynamodb provisioned (sized for the rate),1961.0,,
+24/7,5623.413,aurora provisioned,2029.0,,
+24/7,5623.413,aurora serverless v2,2029.0,,
+24/7,10000.0,raft (always on),40000,158.78,0.0604
+24/7,10000.0,dynamodb on-demand,1961.0,,
+24/7,10000.0,dynamodb on-demand + precheck,4000.0,,
+24/7,10000.0,dynamodb provisioned (sized for the rate),1961.0,,
+24/7,10000.0,aurora provisioned,2029.0,,
+24/7,10000.0,aurora serverless v2,2029.0,,
+24/7,17782.794,raft (always on),40000,158.78,0.034
+24/7,17782.794,dynamodb on-demand,1961.0,,
+24/7,17782.794,dynamodb on-demand + precheck,4000.0,,
+24/7,17782.794,dynamodb provisioned (sized for the rate),1961.0,,
+24/7,17782.794,aurora provisioned,2029.0,,
+24/7,17782.794,aurora serverless v2,2029.0,,
+24/7,31622.777,raft (always on),40000,158.78,0.0191
+24/7,31622.777,dynamodb on-demand,1961.0,,
+24/7,31622.777,dynamodb on-demand + precheck,4000.0,,
+24/7,31622.777,dynamodb provisioned (sized for the rate),1961.0,,
+24/7,31622.777,aurora provisioned,2029.0,,
+24/7,31622.777,aurora serverless v2,2029.0,,
+24/7,56234.133,raft (always on),40000,,
+24/7,56234.133,dynamodb on-demand,1961.0,,
+24/7,56234.133,dynamodb on-demand + precheck,4000.0,,
+24/7,56234.133,dynamodb provisioned (sized for the rate),1961.0,,
+24/7,56234.133,aurora provisioned,2029.0,,
+24/7,56234.133,aurora serverless v2,2029.0,,
+24/7,100000.0,raft (always on),40000,,
+24/7,100000.0,dynamodb on-demand,1961.0,,
+24/7,100000.0,dynamodb on-demand + precheck,4000.0,,
+24/7,100000.0,dynamodb provisioned (sized for the rate),1961.0,,
+24/7,100000.0,aurora provisioned,2029.0,,
+24/7,100000.0,aurora serverless v2,2029.0,,
+4 h/day windows,0.1,raft (always on),40000,158.78,36753.4722
+4 h/day windows,0.1,raft (scheduled windows),40000,26.1,6041.6667
+4 h/day windows,0.1,dynamodb on-demand,1961.0,0.03,6.875
+4 h/day windows,0.1,dynamodb on-demand + precheck,4000.0,0.01,1.875
+4 h/day windows,0.1,dynamodb provisioned (sized for the rate),1961.0,0.05,10.9838
+4 h/day windows,0.1,aurora provisioned,2029.0,106.58,24671.2963
+4 h/day windows,0.1,aurora serverless v2,2029.0,0.0,0.6667
+4 h/day windows,0.178,raft (always on),40000,158.78,20667.9963
+4 h/day windows,0.178,raft (scheduled windows),40000,26.1,3397.4788
+4 h/day windows,0.178,dynamodb on-demand,1961.0,0.05,6.875
+4 h/day windows,0.178,dynamodb on-demand + precheck,4000.0,0.01,1.875
+4 h/day windows,0.178,dynamodb provisioned (sized for the rate),1961.0,0.08,10.9838
+4 h/day windows,0.178,aurora provisioned,2029.0,106.58,13873.6895
+4 h/day windows,0.178,aurora serverless v2,2029.0,0.01,0.6667
+4 h/day windows,0.316,raft (always on),40000,158.78,11622.4684
+4 h/day windows,0.316,raft (scheduled windows),40000,26.1,1910.5428
+4 h/day windows,0.316,dynamodb on-demand,1961.0,0.09,6.875
+4 h/day windows,0.316,dynamodb on-demand + precheck,4000.0,0.03,1.875
+4 h/day windows,0.316,dynamodb provisioned (sized for the rate),1961.0,0.15,10.9838
+4 h/day windows,0.316,aurora provisioned,2029.0,106.58,7801.7489
+4 h/day windows,0.316,aurora serverless v2,2029.0,0.01,0.6667
+4 h/day windows,0.562,raft (always on),40000,158.78,6535.7943
+4 h/day windows,0.562,raft (scheduled windows),40000,26.1,1074.3771
+4 h/day windows,0.562,dynamodb on-demand,1961.0,0.17,6.875
+4 h/day windows,0.562,dynamodb on-demand + precheck,4000.0,0.05,1.875
+4 h/day windows,0.562,dynamodb provisioned (sized for the rate),1961.0,0.27,10.9838
+4 h/day windows,0.562,aurora provisioned,2029.0,106.58,4387.2458
+4 h/day windows,0.562,aurora serverless v2,2029.0,0.02,0.6667
+4 h/day windows,1.0,raft (always on),40000,158.78,3675.3472
+4 h/day windows,1.0,raft (scheduled windows),40000,26.1,604.1667
+4 h/day windows,1.0,dynamodb on-demand,1961.0,0.3,6.875
+4 h/day windows,1.0,dynamodb on-demand + precheck,4000.0,0.08,1.875
+4 h/day windows,1.0,dynamodb provisioned (sized for the rate),1961.0,0.47,10.9838
+4 h/day windows,1.0,aurora provisioned,2029.0,106.58,2467.1296
+4 h/day windows,1.0,aurora serverless v2,2029.0,0.03,0.6667
+4 h/day windows,1.778,raft (always on),40000,158.78,2066.7996
+4 h/day windows,1.778,raft (scheduled windows),40000,26.1,339.7479
+4 h/day windows,1.778,dynamodb on-demand,1961.0,0.53,6.875
+4 h/day windows,1.778,dynamodb on-demand + precheck,4000.0,0.14,1.875
+4 h/day windows,1.778,dynamodb provisioned (sized for the rate),1961.0,0.84,10.9838
+4 h/day windows,1.778,aurora provisioned,2029.0,106.58,1387.3689
+4 h/day windows,1.778,aurora serverless v2,2029.0,0.05,0.6667
+4 h/day windows,3.162,raft (always on),40000,158.78,1162.2468
+4 h/day windows,3.162,raft (scheduled windows),40000,26.1,191.0543
+4 h/day windows,3.162,dynamodb on-demand,1961.0,0.94,6.875
+4 h/day windows,3.162,dynamodb on-demand + precheck,4000.0,0.26,1.875
+4 h/day windows,3.162,dynamodb provisioned (sized for the rate),1961.0,1.5,10.9838
+4 h/day windows,3.162,aurora provisioned,2029.0,106.58,780.1749
+4 h/day windows,3.162,aurora serverless v2,2029.0,0.09,0.6667
+4 h/day windows,5.623,raft (always on),40000,158.78,653.5794
+4 h/day windows,5.623,raft (scheduled windows),40000,26.1,107.4377
+4 h/day windows,5.623,dynamodb on-demand,1961.0,1.67,6.875
+4 h/day windows,5.623,dynamodb on-demand + precheck,4000.0,0.46,1.875
+4 h/day windows,5.623,dynamodb provisioned (sized for the rate),1961.0,2.67,10.9838
+4 h/day windows,5.623,aurora provisioned,2029.0,106.58,438.7246
+4 h/day windows,5.623,aurora serverless v2,2029.0,0.16,0.6667
+4 h/day windows,10.0,raft (always on),40000,158.78,367.5347
+4 h/day windows,10.0,raft (scheduled windows),40000,26.1,60.4167
+4 h/day windows,10.0,dynamodb on-demand,1961.0,2.97,6.875
+4 h/day windows,10.0,dynamodb on-demand + precheck,4000.0,0.81,1.875
+4 h/day windows,10.0,dynamodb provisioned (sized for the rate),1961.0,4.75,10.9838
+4 h/day windows,10.0,aurora provisioned,2029.0,106.58,246.713
+4 h/day windows,10.0,aurora serverless v2,2029.0,0.29,0.6667
+4 h/day windows,17.783,raft (always on),40000,158.78,206.68
+4 h/day windows,17.783,raft (scheduled windows),40000,26.1,33.9748
+4 h/day windows,17.783,dynamodb on-demand,1961.0,5.28,6.875
+4 h/day windows,17.783,dynamodb on-demand + precheck,4000.0,1.44,1.875
+4 h/day windows,17.783,dynamodb provisioned (sized for the rate),1961.0,8.44,10.9838
+4 h/day windows,17.783,aurora provisioned,2029.0,106.58,138.7369
+4 h/day windows,17.783,aurora serverless v2,2029.0,0.51,0.6667
+4 h/day windows,31.623,raft (always on),40000,158.78,116.2247
+4 h/day windows,31.623,raft (scheduled windows),40000,26.1,19.1054
+4 h/day windows,31.623,dynamodb on-demand,1961.0,9.39,6.875
+4 h/day windows,31.623,dynamodb on-demand + precheck,4000.0,2.56,1.875
+4 h/day windows,31.623,dynamodb provisioned (sized for the rate),1961.0,15.01,10.9838
+4 h/day windows,31.623,aurora provisioned,2029.0,106.58,78.0175
+4 h/day windows,31.623,aurora serverless v2,2029.0,0.91,0.6667
+4 h/day windows,56.234,raft (always on),40000,158.78,65.3579
+4 h/day windows,56.234,raft (scheduled windows),40000,26.1,10.7438
+4 h/day windows,56.234,dynamodb on-demand,1961.0,16.7,6.875
+4 h/day windows,56.234,dynamodb on-demand + precheck,4000.0,4.55,1.875
+4 h/day windows,56.234,dynamodb provisioned (sized for the rate),1961.0,26.68,10.9838
+4 h/day windows,56.234,aurora provisioned,2029.0,106.58,43.8725
+4 h/day windows,56.234,aurora serverless v2,2029.0,1.62,0.6667
+4 h/day windows,100.0,raft (always on),40000,158.78,36.7535
+4 h/day windows,100.0,raft (scheduled windows),40000,26.1,6.0417
+4 h/day windows,100.0,dynamodb on-demand,1961.0,29.7,6.875
+4 h/day windows,100.0,dynamodb on-demand + precheck,4000.0,8.1,1.875
+4 h/day windows,100.0,dynamodb provisioned (sized for the rate),1961.0,47.45,10.9838
+4 h/day windows,100.0,aurora provisioned,2029.0,106.58,24.6713
+4 h/day windows,100.0,aurora serverless v2,2029.0,2.88,0.6667
+4 h/day windows,177.828,raft (always on),40000,158.78,20.668
+4 h/day windows,177.828,raft (scheduled windows),40000,26.1,3.3975
+4 h/day windows,177.828,dynamodb on-demand,1961.0,52.81,6.875
+4 h/day windows,177.828,dynamodb on-demand + precheck,4000.0,14.4,1.875
+4 h/day windows,177.828,dynamodb provisioned (sized for the rate),1961.0,84.38,10.9838
+4 h/day windows,177.828,aurora provisioned,2029.0,106.58,13.8737
+4 h/day windows,177.828,aurora serverless v2,2029.0,5.12,0.6667
+4 h/day windows,316.228,raft (always on),40000,158.78,11.6225
+4 h/day windows,316.228,raft (scheduled windows),40000,26.1,1.9105
+4 h/day windows,316.228,dynamodb on-demand,1961.0,93.92,6.875
+4 h/day windows,316.228,dynamodb on-demand + precheck,4000.0,25.61,1.875
+4 h/day windows,316.228,dynamodb provisioned (sized for the rate),1961.0,150.05,10.9838
+4 h/day windows,316.228,aurora provisioned,2029.0,106.58,7.8017
+4 h/day windows,316.228,aurora serverless v2,2029.0,9.11,0.6667
+4 h/day windows,562.341,raft (always on),40000,158.78,6.5358
+4 h/day windows,562.341,raft (scheduled windows),40000,26.1,1.0744
+4 h/day windows,562.341,dynamodb on-demand,1961.0,167.02,6.875
+4 h/day windows,562.341,dynamodb on-demand + precheck,4000.0,45.55,1.875
+4 h/day windows,562.341,dynamodb provisioned (sized for the rate),1961.0,266.83,10.9838
+4 h/day windows,562.341,aurora provisioned,2029.0,106.58,4.3872
+4 h/day windows,562.341,aurora serverless v2,2029.0,16.2,0.6667
+4 h/day windows,1000.0,raft (always on),40000,158.78,3.6753
+4 h/day windows,1000.0,raft (scheduled windows),40000,26.1,0.6042
+4 h/day windows,1000.0,dynamodb on-demand,1961.0,297.0,6.875
+4 h/day windows,1000.0,dynamodb on-demand + precheck,4000.0,81.0,1.875
+4 h/day windows,1000.0,dynamodb provisioned (sized for the rate),1961.0,474.5,10.9838
+4 h/day windows,1000.0,aurora provisioned,2029.0,106.58,2.4671
+4 h/day windows,1000.0,aurora serverless v2,2029.0,28.8,0.6667
+4 h/day windows,1778.279,raft (always on),40000,158.78,2.0668
+4 h/day windows,1778.279,raft (scheduled windows),40000,26.1,0.3397
+4 h/day windows,1778.279,dynamodb on-demand,1961.0,528.15,6.875
+4 h/day windows,1778.279,dynamodb on-demand + precheck,4000.0,144.04,1.875
+4 h/day windows,1778.279,dynamodb provisioned (sized for the rate),1961.0,843.79,10.9838
+4 h/day windows,1778.279,aurora provisioned,2029.0,106.58,1.3874
+4 h/day windows,1778.279,aurora serverless v2,2029.0,51.21,0.6667
+4 h/day windows,3162.278,raft (always on),40000,158.78,1.1622
+4 h/day windows,3162.278,raft (scheduled windows),40000,26.1,0.1911
+4 h/day windows,3162.278,dynamodb on-demand,1961.0,,
+4 h/day windows,3162.278,dynamodb on-demand + precheck,4000.0,256.14,1.875
+4 h/day windows,3162.278,dynamodb provisioned (sized for the rate),1961.0,,
+4 h/day windows,3162.278,aurora provisioned,2029.0,,
+4 h/day windows,3162.278,aurora serverless v2,2029.0,,
+4 h/day windows,5623.413,raft (always on),40000,158.78,0.6536
+4 h/day windows,5623.413,raft (scheduled windows),40000,26.1,0.1074
+4 h/day windows,5623.413,dynamodb on-demand,1961.0,,
+4 h/day windows,5623.413,dynamodb on-demand + precheck,4000.0,,
+4 h/day windows,5623.413,dynamodb provisioned (sized for the rate),1961.0,,
+4 h/day windows,5623.413,aurora provisioned,2029.0,,
+4 h/day windows,5623.413,aurora serverless v2,2029.0,,
+4 h/day windows,10000.0,raft (always on),40000,158.78,0.3675
+4 h/day windows,10000.0,raft (scheduled windows),40000,26.1,0.0604
+4 h/day windows,10000.0,dynamodb on-demand,1961.0,,
+4 h/day windows,10000.0,dynamodb on-demand + precheck,4000.0,,
+4 h/day windows,10000.0,dynamodb provisioned (sized for the rate),1961.0,,
+4 h/day windows,10000.0,aurora provisioned,2029.0,,
+4 h/day windows,10000.0,aurora serverless v2,2029.0,,
+4 h/day windows,17782.794,raft (always on),40000,158.78,0.2067
+4 h/day windows,17782.794,raft (scheduled windows),40000,26.1,0.034
+4 h/day windows,17782.794,dynamodb on-demand,1961.0,,
+4 h/day windows,17782.794,dynamodb on-demand + precheck,4000.0,,
+4 h/day windows,17782.794,dynamodb provisioned (sized for the rate),1961.0,,
+4 h/day windows,17782.794,aurora provisioned,2029.0,,
+4 h/day windows,17782.794,aurora serverless v2,2029.0,,
+4 h/day windows,31622.777,raft (always on),40000,158.78,0.1162
+4 h/day windows,31622.777,raft (scheduled windows),40000,26.1,0.0191
+4 h/day windows,31622.777,dynamodb on-demand,1961.0,,
+4 h/day windows,31622.777,dynamodb on-demand + precheck,4000.0,,
+4 h/day windows,31622.777,dynamodb provisioned (sized for the rate),1961.0,,
+4 h/day windows,31622.777,aurora provisioned,2029.0,,
+4 h/day windows,31622.777,aurora serverless v2,2029.0,,
+4 h/day windows,56234.133,raft (always on),40000,,
+4 h/day windows,56234.133,raft (scheduled windows),40000,,
+4 h/day windows,56234.133,dynamodb on-demand,1961.0,,
+4 h/day windows,56234.133,dynamodb on-demand + precheck,4000.0,,
+4 h/day windows,56234.133,dynamodb provisioned (sized for the rate),1961.0,,
+4 h/day windows,56234.133,aurora provisioned,2029.0,,
+4 h/day windows,56234.133,aurora serverless v2,2029.0,,
+4 h/day windows,100000.0,raft (always on),40000,,
+4 h/day windows,100000.0,raft (scheduled windows),40000,,
+4 h/day windows,100000.0,dynamodb on-demand,1961.0,,
+4 h/day windows,100000.0,dynamodb on-demand + precheck,4000.0,,
+4 h/day windows,100000.0,dynamodb provisioned (sized for the rate),1961.0,,
+4 h/day windows,100000.0,aurora provisioned,2029.0,,
+4 h/day windows,100000.0,aurora serverless v2,2029.0,,
