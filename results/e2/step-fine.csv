@@ -1,0 +1,2 @@
+slots,max_users,max_req_per_s,p95_ms,error_pct,stopped_by_slo,run_start,run_end,run
+1,8,1014.9,9,0.99,true,1797182472,1797183075,E2-step-conditional-4srv-1slots-fine-20261213T172112Z
