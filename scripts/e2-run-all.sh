@@ -175,7 +175,7 @@ metrics() {
   keys_ok
   table=$(tf_out table_name); cluster=$(tf_out cluster_name); service=$(tf_out service_name)
   [ -f "$OUT/metrics.csv" ] || echo "run,conditional_check_failed,write_units,write_throttles,cpu_avg_pct,cpu_max_pct" > "$OUT/metrics.csv"
-  for f in "$OUT/summary.csv" "$OUT/step.csv"; do
+  for f in "$OUT/summary.csv" "$OUT"/step*.csv; do
     [ -f "$f" ] || continue
     # the last three columns of every row are run_start, run_end, run
     awk -F, 'NR > 1 { print $(NF-2), $(NF-1), $NF }' "$f" | while read -r start end run; do
@@ -263,22 +263,26 @@ rush() {
 # step: conditional on 4 servers, 10 more patients every minute until p95 > 500 ms or
 # errors > 1% (Locust's step shape stops there). Once with 1 slot (every write on one
 # DynamoDB item) and once with 1,000, to see if one popular slot lowers the max
+# Finer rerun on one slot (start at 1 patient, add 1 a minute), saved separately:
+#   STEP_SLOTS=1 STEP_START=1 STEP_ADD=1 STEP_CSV=results/e2/step-fine.csv STEP_TAG=-fine scripts/e2-run-all.sh step
 step() {
-  [ -f "$OUT/step.csv" ] || echo "slots,max_users,max_req_per_s,p95_ms,error_pct,stopped_by_slo,run_start,run_end,run" > "$OUT/step.csv"
+  local slots_list="${STEP_SLOTS:-1 1000}" csv="${STEP_CSV:-$OUT/step.csv}" tag="${STEP_TAG:-}"
+  [ -f "$csv" ] || echo "slots,max_users,max_req_per_s,p95_ms,error_pct,stopped_by_slo,run_start,run_end,run" > "$csv"
   deploy conditional 4
   local quiet=0
   # a step test adds 10 patients a minute until it gets too slow, so it can run far
   # past the rush's 15-minute limit (the 1,000-slot one took ~20 min). bash's local is
   # seen by the functions this one calls, so run_loadtest uses this limit here
   local LOADTEST_LIMIT="${STEP_LIMIT:-3600}"
-  for slots in 1 1000; do
-    if grep -q "^$slots," "$OUT/step.csv"; then
-      say "skip step test with $slots slots (already in step.csv)"
+  for slots in $slots_list; do
+    if grep -q "^$slots," "$csv"; then
+      say "skip step test with $slots slots (already in $csv)"
       continue
     fi
-    local name="E2-step-conditional-4srv-${slots}slots" dir
+    local name="E2-step-conditional-4srv-${slots}slots$tag" dir
     say "run $name"
     dir=$(loadtest "$name" "$slots" --shape step --workload concentrated \
+      -e STEP_START="${STEP_START:-10}" -e STEP_ADD="${STEP_ADD:-10}" \
       -e THINK_MIN=0 -e THINK_MAX=0 -e MIX=1,99,1,0 -e SKIP_BROWSE=1)
     [ -f "$dir/summary.json" ] || die "no summary.json in $dir"
     local win
@@ -286,7 +290,7 @@ step() {
     quiet=$(next_minute "${win#*,}")
     jq -r --arg s "$slots" --arg win "$win" --arg run "$(basename "$dir")" \
       '[$s, .max_sustainable.users, .max_sustainable.rps, .max_sustainable.p95_ms, .max_sustainable.error_pct, .stopped_by_slo, $win, $run] | map(tostring) | join(",")' \
-      "$dir/summary.json" >> "$OUT/step.csv"
+      "$dir/summary.json" >> "$csv"
     say "saved step test, $slots slots"
   done
   fetch_metrics
