@@ -99,7 +99,7 @@ def main():
         err = m[("conditional", 4, s)]["err"]
         right.annotate(f"{err:.0f}% throttled", (s, m[("conditional", 4, s)]["holds_s"]), textcoords="offset points",
                        xytext=(0, -18), ha="center" if s < 100 else "right", color="#191919", fontsize=8)
-    right.annotate("conditional caps at ~1,000 holds/s: every attempt is a\nwrite, even a rejected one (DynamoDB's per-item write\nlimit). naive and lock reject with a read, so no throttling.",
+    right.annotate("conditional caps at ~1,000 holds/s: every attempt is a\nwrite, even a rejected one (DynamoDB's per-partition write\nlimit). naive and lock reject with a read, so no throttling.",
                    (1, 380), color="#191919", fontsize=9)
     right.set_ylim(bottom=0)
 
