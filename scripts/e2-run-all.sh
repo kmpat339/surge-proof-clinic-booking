@@ -28,7 +28,8 @@ SLOT_COUNTS="${SLOT_COUNTS:-1 10 100 1000}"
 REPS="${REPS:-3}"
 export AWS_REGION="${AWS_REGION:-us-east-1}"   # for the check's table lookup
 LOADTEST_LIMIT="${LOADTEST_LIMIT:-900}"        # seconds; a rush takes ~2-7 min end to end
-mkdir -p "$OUT" results/local
+CHECK=.clinic/bin/e2-check                     # the check, built once per run of this script
+mkdir -p "$OUT" results/local .clinic/bin
 
 # say MSG: print a timestamped line and keep it in the log. Goes to stderr, so it
 # never mixes into a function's captured output (loadtest's folder path)
@@ -91,35 +92,42 @@ run_loadtest() {
   wait "$pid"   # its exit code
 }
 
-# loadtest NAME ARGS: run Locust in AWS, then print the folder its results landed in.
-# A test over the time limit is retried once. Locust exits non-zero when requests
-# fail; the results are still downloaded, so only a missing folder stops the script
-loadtest() {
-  local name=$1; shift
-  local rc=0
+# fresh_run NAME SLOTS ARGS: one attempt from a clean start: seed the table, wait for
+# a fresh clock minute, run the load test (with its time limit), then print the results
+# folder THIS attempt made (newer than a marker file), or nothing if it made none.
+# Reads and sets the caller's $quiet (bash locals are seen by called functions).
+# seed's output goes to stderr so it never mixes into the printed folder path
+fresh_run() {
+  local name=$1 slots=$2; shift 2
+  local mark rc=0
   keys_ok
+  wait_until "$quiet"           # the last run's (or failed attempt's) final minute is over
+  seed "$slots" >&2
+  wait_until "$(next_minute)"   # and the seed's minute is over before the load starts
+  mark=$(mktemp)
   run_loadtest "$name" "$@" || rc=$?
-  if [ "$rc" -eq 124 ]; then
-    keys_ok
-    say "retrying $name once"
-    rc=0
-    run_loadtest "$name" "$@" || rc=$?
-    [ "$rc" -ne 124 ] || die "loadtest $name ran over the time limit twice"
-  fi
-  [ "$rc" -eq 0 ] || say "loadtest $name exited $rc, using its results anyway"
+  [ "$rc" -eq 0 ] || say "loadtest $name exited $rc (124 = ran over the time limit)"
+  # only a folder created after the marker: never an older run with the same name
+  find results/local -maxdepth 1 -type d -name "$name-*" -newer "$mark" | sort | tail -1
+  rm -f "$mark"
+}
+
+# loadtest NAME SLOTS ARGS: up to 3 fresh attempts (seed + new minute + load test each),
+# then print the results folder. Locust exits non-zero when requests fail but the
+# results are still downloaded, so only an attempt with no results folder is retried
+loadtest() {
+  local name=$1 slots=$2; shift 2
   local dir try
-  dir=$(ls -td results/local/"$name"-*/ 2>/dev/null | head -1)   # newest folder for this name
-  # no results at all (e.g. the image build hit a network error): try again, up to 2 more times
-  for try in 2 3; do
-    [ -z "$dir" ] || [ ! -d "$dir/history" ] || break
-    say "no results for $name, waiting 30 s and trying again (try $try of 3)"
-    sleep 30
-    keys_ok
-    run_loadtest "$name" "$@" || true
-    dir=$(ls -td results/local/"$name"-*/ 2>/dev/null | head -1)
+  for try in 1 2 3; do
+    dir=$(fresh_run "$name" "$slots" "$@")
+    if [ -n "$dir" ] && [ -d "$dir/history" ]; then
+      echo "$dir"
+      return 0
+    fi
+    say "no results for $name (try $try of 3)"
+    quiet=$(next_minute)   # the failed attempt may have written: start over in a fresh minute
   done
-  [ -n "$dir" ] && [ -d "$dir/history" ] || die "no results folder for $name after 3 tries"
-  echo "${dir%/}"
+  die "no results folder for $name after 3 tries"
 }
 
 # hold_stats DIR: the POST /holds row of locust_stats.csv as
@@ -163,7 +171,8 @@ cw() {
 # metrics: CloudWatch numbers for every run in summary.csv and step.csv that isn't in
 # metrics.csv yet. Skips runs that ended under 3 minutes ago (CloudWatch is late)
 metrics() {
-  local table cluster service f start end run from to
+  local table cluster service f start end run from to ccf wcu thr cpua cpum v
+  keys_ok
   table=$(tf_out table_name); cluster=$(tf_out cluster_name); service=$(tf_out service_name)
   [ -f "$OUT/metrics.csv" ] || echo "run,conditional_check_failed,write_units,write_throttles,cpu_avg_pct,cpu_max_pct" > "$OUT/metrics.csv"
   for f in "$OUT/summary.csv" "$OUT/step.csv"; do
@@ -173,7 +182,20 @@ metrics() {
       if grep -q "^$run," "$OUT/metrics.csv"; then continue; fi
       if [ $(( $(date +%s) - end )) -lt 180 ]; then say "metrics for $run: too fresh, run '$0 metrics' later"; continue; fi
       from=$(( start / 60 * 60 )); to=$(next_minute "$end")   # whole minutes around the run
-      echo "$run,$(cw AWS/DynamoDB ConditionalCheckFailedRequests Sum $from $to Name=TableName,Value="$table"),$(cw AWS/DynamoDB ConsumedWriteCapacityUnits Sum $from $to Name=TableName,Value="$table"),$(cw AWS/DynamoDB WriteThrottleEvents Sum $from $to Name=TableName,Value="$table"),$(cw AWS/ECS CPUUtilization Average $from $to Name=ClusterName,Value="$cluster" Name=ServiceName,Value="$service"),$(cw AWS/ECS CPUUtilization Maximum $from $to Name=ClusterName,Value="$cluster" Name=ServiceName,Value="$service")" >> "$OUT/metrics.csv"
+      # each number in its own variable, so a failed CloudWatch call is caught here
+      # instead of saving an empty row that would never be fetched again
+      if ! { ccf=$(cw AWS/DynamoDB ConditionalCheckFailedRequests Sum $from $to Name=TableName,Value="$table") &&
+        wcu=$(cw AWS/DynamoDB ConsumedWriteCapacityUnits Sum $from $to Name=TableName,Value="$table") &&
+        thr=$(cw AWS/DynamoDB WriteThrottleEvents Sum $from $to Name=TableName,Value="$table") &&
+        cpua=$(cw AWS/ECS CPUUtilization Average $from $to Name=ClusterName,Value="$cluster" Name=ServiceName,Value="$service") &&
+        cpum=$(cw AWS/ECS CPUUtilization Maximum $from $to Name=ClusterName,Value="$cluster" Name=ServiceName,Value="$service"); }; then
+        say "metrics for $run: a CloudWatch call failed, not saved (run '$0 metrics' again)"
+        continue
+      fi
+      for v in "$ccf" "$wcu" "$thr" "$cpua" "$cpum"; do
+        [[ "$v" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { say "metrics for $run: got '$v', not a number, not saved"; continue 2; }
+      done
+      echo "$run,$ccf,$wcu,$thr,$cpua,$cpum" >> "$OUT/metrics.csv"
       say "metrics saved for $run"
     done
   done
@@ -191,6 +213,7 @@ rush() {
   local mode=$1 tasks=$2 table
   case "$mode" in naive|lock|conditional) ;; *) die "mode must be naive, lock or conditional" ;; esac
   table=$(tf_out table_name)
+  go build -o "$CHECK" ./src/check || die "can't build the check (src/check)"
 
   [ -f "$OUT/summary.csv" ] || echo "approach,servers,slots,rep,peak,hold_ok,slots_double_held,extra_winners,double_booked_slots,lost_bookings,check_exit,hold_requests,hold_failures,holds_per_s,p50_ms,p95_ms,p99_ms,error_pct,run_start,run_end,run" > "$OUT/summary.csv"
   deploy "$mode" "$tasks"
@@ -202,25 +225,23 @@ rush() {
         say "skip $mode / $tasks srv / $slots slots / rep $rep / $PEAK patients (already in summary)"
         continue
       fi
-      local name="E2-$mode-${tasks}srv-${slots}slots-r$rep" dir code
+      # the crowd size is in the name, so runs with another PEAK never share a folder name
+      local name="E2-$mode-${tasks}srv-${slots}slots-p${PEAK}-r$rep" dir code
       say "run $name"
-      keys_ok
-      wait_until "$quiet"         # the last run's final minute is over before the seed writes
-      seed "$slots"
-      wait_until "$(next_minute)" # and the seed's minute is over before the rush starts
 
       # the rush: nobody before the spike (BASE=0), then PEAK patients arrive almost
       # at once (RATE 1000/s), no pauses, and nearly every action is a hold
       # (MIX = browse,hold,confirm,release; a patient with a hold always confirms).
       # SKIP_BROWSE=1: no slot list first, every patient goes straight to a hold
-      dir=$(loadtest "$name" --shape spike --workload concentrated \
+      dir=$(loadtest "$name" "$slots" --shape spike --workload concentrated \
         -e SPIKE_BASE=0 -e SPIKE_AT=2 -e SPIKE_PEAK="$PEAK" -e SPIKE_RATE=1000 \
         -e SPIKE_HOLD=10 -e SPIKE_FADE=1 -e THINK_MIN=0 -e THINK_MAX=0 -e MIX=1,99,1,0 -e SKIP_BROWSE=1)
 
       # check before the next seed wipes the table: 0 = fine, 1 = real double-booking
-      # or lost booking (a result for naive, not a script error), 2 = check broke
+      # or lost booking (a result for naive, not a script error), 2 = check broke.
+      # The built binary, not go run: go run reports every failure as exit 1
       code=0
-      go run ./src/check -table "$table" "$dir" 2>&1 | tee -a "$LOG" || code=$?
+      "$CHECK" -table "$table" "$dir" 2>&1 | tee -a "$LOG" || code=$?
       [ "$code" -le 1 ] || die "check couldn't run on $dir"
 
       # one summary row: correctness from check.json, speed from Locust
@@ -257,10 +278,7 @@ step() {
     fi
     local name="E2-step-conditional-4srv-${slots}slots" dir
     say "run $name"
-    wait_until "$quiet"
-    seed "$slots"
-    wait_until "$(next_minute)"
-    dir=$(loadtest "$name" --shape step --workload concentrated \
+    dir=$(loadtest "$name" "$slots" --shape step --workload concentrated \
       -e THINK_MIN=0 -e THINK_MAX=0 -e MIX=1,99,1,0 -e SKIP_BROWSE=1)
     [ -f "$dir/summary.json" ] || die "no summary.json in $dir"
     local win
