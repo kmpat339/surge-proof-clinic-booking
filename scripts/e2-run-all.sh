@@ -246,6 +246,10 @@ step() {
   [ -f "$OUT/step.csv" ] || echo "slots,max_users,max_req_per_s,p95_ms,error_pct,stopped_by_slo,run_start,run_end,run" > "$OUT/step.csv"
   deploy conditional 4
   local quiet=0
+  # a step test adds 10 patients a minute until it gets too slow, so it can run far
+  # past the rush's 15-minute limit (the 1,000-slot one took ~20 min). bash's local is
+  # seen by the functions this one calls, so run_loadtest uses this limit here
+  local LOADTEST_LIMIT="${STEP_LIMIT:-3600}"
   for slots in 1 1000; do
     if grep -q "^$slots," "$OUT/step.csv"; then
       say "skip step test with $slots slots (already in step.csv)"
