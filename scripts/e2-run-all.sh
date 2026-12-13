@@ -51,8 +51,16 @@ keys_ok() {
 deploy() {
   keys_ok
   say "deploy: hold_mode=$1, $2 task(s)"
-  setup deploy --set hold_mode="$1" --set desired_count="$2" --set autoscaling_enabled=false --yes --fast \
-    || die "deploy failed (see $LOG)"
+  # up to 3 tries: a network blip (e.g. Docker Hub resetting the connection) shouldn't end the night
+  local try
+  for try in 1 2 3; do
+    if setup deploy --set hold_mode="$1" --set desired_count="$2" --set autoscaling_enabled=false --yes --fast; then
+      return 0
+    fi
+    say "deploy try $try failed, waiting 30 s"
+    sleep 30
+  done
+  die "deploy failed 3 times (see $LOG)"
 }
 
 # seed SLOTS: wipe the table and leave exactly SLOTS open covid-vaccine slots at clinic-1,
@@ -99,9 +107,18 @@ loadtest() {
     [ "$rc" -ne 124 ] || die "loadtest $name ran over the time limit twice"
   fi
   [ "$rc" -eq 0 ] || say "loadtest $name exited $rc, using its results anyway"
-  local dir
+  local dir try
   dir=$(ls -td results/local/"$name"-*/ 2>/dev/null | head -1)   # newest folder for this name
-  [ -n "$dir" ] && [ -d "$dir/history" ] || die "no results folder for $name"
+  # no results at all (e.g. the image build hit a network error): try again, up to 2 more times
+  for try in 2 3; do
+    [ -z "$dir" ] || [ ! -d "$dir/history" ] || break
+    say "no results for $name, waiting 30 s and trying again (try $try of 3)"
+    sleep 30
+    keys_ok
+    run_loadtest "$name" "$@" || true
+    dir=$(ls -td results/local/"$name"-*/ 2>/dev/null | head -1)
+  done
+  [ -n "$dir" ] && [ -d "$dir/history" ] || die "no results folder for $name after 3 tries"
   echo "${dir%/}"
 }
 
