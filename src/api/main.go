@@ -27,8 +27,10 @@ import (
 )
 
 // server holds the one thing every handler needs: the slot store.
+// wr is nil when waiting room is off
 type server struct {
 	store slotstore.Store
+	wr	*waitingRoom
 }
 
 // holdJSON is the one JSON shape for holds: the body of POST /holds, the
@@ -65,7 +67,13 @@ func main() {
 	store, cacheMode := withCache(store, os.Getenv("REDIS_ADDR"), ttl)
 	logger.Info("slot store ready", "backend", backend, "cache", cacheMode)
 	
-	s := &server{store: store}
+	wr, err := newWaitingRoom(context.Background())
+	if err != nil {
+		logger.Error("can't set up waiting room", "err", err)
+		os.Exit(1)
+	} 
+	logger.Info("waiting room", "enabled", wr != nil )
+	s := &server{store: store, wr: wr}
 
 
 	r := newRouter(s, logger)
@@ -112,6 +120,12 @@ func newRouter(s *server, logger *slog.Logger) *gin.Engine {
 	// all hold routes live in one group, so a waiting-room check can be added
 	// in one place later with holds.Use(...)
 	holds := r.Group("/holds")
+	// if waiting room is on
+	if s.wr != nil {
+		r.POST("/join", s.wr.join)
+		r.GET("/status", s.wr.status)
+		holds.Use(s.wr.requireAdmitted)
+	}
 	holds.POST("", s.hold)
 	holds.POST("/confirm", s.confirm)
 	holds.POST("/release", s.release)
