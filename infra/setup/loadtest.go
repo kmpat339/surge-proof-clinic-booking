@@ -257,7 +257,11 @@ func (a *App) followLoadgen(ctx context.Context, outs map[string]tfOutput, task,
 	for {
 		readLogs()
 		out, err := a.run.Output(ctx, "", "aws", "ecs", "describe-tasks", "--cluster", cluster, "--tasks", task, "--output", "json")
-		if err == nil {
+		if err != nil {
+			// keep waiting: the test runs on in AWS, and once ./setup.sh creds has saved a new
+			// session this picks up its logs and results. Just don't pretend all is well.
+			status = "AWS calls failing (Learner Lab session over? run ./setup.sh creds; the test keeps running)"
+		} else {
 			var doc struct {
 				Tasks []struct {
 					LastStatus    string `json:"lastStatus"`

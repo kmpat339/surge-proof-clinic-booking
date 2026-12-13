@@ -36,6 +36,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
@@ -273,22 +274,59 @@ func summarize(lines []line) result {
 // lookupFunc returns a slot's status and owner from the store, or found=false.
 type lookupFunc func(ctx context.Context, clinic, slot string) (status, heldBy string, found bool, err error)
 
+// lookupWorkers is how many slots are looked up at once. One at a time, a laptop
+// spends ~25 ms per slot waiting on DynamoDB: 10,000 bookings took 5 minutes.
+const lookupWorkers = 32
+
 // lostBookings checks every confirmed booking against the store: each patient
 // told "booked" must own that slot as status booked.
 // Output: one line per lost booking (sorted), or an error from the store.
 func lostBookings(ctx context.Context, confirmed map[string][]string, lookup lookupFunc) ([]string, error) {
-	lost := []string{} // empty, not nil, so check.json shows []
-	for k, patients := range confirmed {
-		clinic, slot, _ := strings.Cut(k, "/")
-		status, heldBy, found, err := lookup(ctx, clinic, slot)
-		if err != nil {
-			return nil, err
-		}
-		for _, p := range patients {
-			if !found || status != "booked" || heldBy != p {
-				lost = append(lost, fmt.Sprintf("%s %s (table: found=%v status=%q held_by=%q)", k, p, found, status, heldBy))
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	keys := make(chan string)
+	var (
+		mu       sync.Mutex
+		lost     = []string{} // empty, not nil, so check.json shows []
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	for range lookupWorkers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for k := range keys {
+				clinic, slot, _ := strings.Cut(k, "/")
+				status, heldBy, found, err := lookup(ctx, clinic, slot)
+				mu.Lock()
+				if err != nil {
+					if firstErr == nil {
+						firstErr = err
+						cancel() // the remaining lookups fail fast
+					}
+				} else {
+					for _, p := range confirmed[k] {
+						if !found || status != "booked" || heldBy != p {
+							lost = append(lost, fmt.Sprintf("%s %s (table: found=%v status=%q held_by=%q)", k, p, found, status, heldBy))
+						}
+					}
+				}
+				mu.Unlock()
 			}
+		}()
+	}
+	for k := range confirmed {
+		if ctx.Err() != nil {
+			break
 		}
+		keys <- k
+	}
+	close(keys)
+	wg.Wait()
+
+	if firstErr != nil {
+		return nil, firstErr
 	}
 	sort.Strings(lost)
 	return lost, nil

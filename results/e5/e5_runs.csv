@@ -1,0 +1,8 @@
+run,label,fault,detail,pre_rps,window_s,failed_in_window,requests_in_window,error_pct_in_window,retried_ops_in_window,alb_stopped_routing_s,replacement_launched_s,capacity_restored_s,redis_down_s,redis_available_s,recovery_95_s,p95_before_ms,p95_peak_ms,double_booked_slots,lost_bookings
+E5-F1-20261213T191916Z,F1,F1,mode=stop kill=1 running=4 healthy=4,862.4,73.7,0,56041,0.0,0,43.4,44.4,73.7,,,73.0,21.0,6976.0,0,0
+E5-F1h-10s-20261213T202816Z,F1h-10s,F1h-10s,mode=freeze kill=1 running=4 healthy=4,853.4,53.0,0,22448,0.0,1579,23.9,32.5,53.0,,,53.0,21.8,20569.2,0,0
+E5-F1h-20261213T195315Z,F1h,F1h,mode=freeze kill=1 running=4 healthy=4,851.8,76.3,15,30937,0.05,2455,43.1,44.2,76.3,,,92.0,32.5,20639.8,0,0
+E5-F2-20261213T193617Z,F2,F2,mode=stop kill=2 running=4 healthy=4,862.9,125.0,0,93034,0.0,0,4.7,5.7,125.0,,,47.0,21.0,4507.2,0,0
+E5-F3-20261213T204526Z,F3,F3,mode=stop kill=2 running=4 healthy=4,860.0,110.7,0,80097,0.0,0,4.9,5.8,110.7,,,46.0,29.0,7813.8,0,0
+E5-F4-20261213T201044Z,F4,F4,reboot redis clinic-redis,862.5,96.7,0,83430,0.0,0,,,,34.0,96.7,0.0,21.5,49.0,0,0
+E5-F4-cache-20261213T211841Z,F4-cache,F4-cache,reboot redis clinic-redis,866.0,69.3,0,55288,0.0,0,,,,6.7,69.3,22.0,7.0,6080.2,0,0

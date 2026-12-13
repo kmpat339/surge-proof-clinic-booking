@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -100,6 +102,40 @@ func TestLostBookings(t *testing.T) {
 	}
 	if len(lost) != 2 || !strings.HasPrefix(lost[0], "clinic-1/B p2") || !strings.HasPrefix(lost[1], "clinic-1/C p3") {
 		t.Fatalf("lost = %v, want B/p2 and C/p3", lost)
+	}
+}
+
+// Many slots are looked up in parallel: every lost one is still found, in order,
+// and a store error stops the check instead of being skipped.
+func TestLostBookingsParallel(t *testing.T) {
+	confirmed := map[string][]string{}
+	for i := range 1000 {
+		confirmed[fmt.Sprintf("clinic-1/S%04d", i)] = []string{fmt.Sprintf("p%d", i)}
+	}
+	fake := func(_ context.Context, clinic, slot string) (string, string, bool, error) {
+		var i int
+		fmt.Sscanf(slot, "S%d", &i)
+		if i%100 == 7 {
+			return "open", "", true, nil // lost
+		}
+		return "booked", fmt.Sprintf("p%d", i), true, nil
+	}
+	lost, err := lostBookings(context.Background(), confirmed, fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lost) != 10 || !strings.HasPrefix(lost[0], "clinic-1/S0007 p7") || !strings.HasPrefix(lost[9], "clinic-1/S0907 p907") {
+		t.Fatalf("lost = %v, want the 10 slots ending in 07", lost)
+	}
+
+	failing := func(_ context.Context, clinic, slot string) (string, string, bool, error) {
+		if slot == "S0500" {
+			return "", "", false, errors.New("throttled")
+		}
+		return fake(context.Background(), clinic, slot)
+	}
+	if _, err := lostBookings(context.Background(), confirmed, failing); err == nil || err.Error() != "throttled" {
+		t.Fatalf("err = %v, want throttled", err)
 	}
 }
 
