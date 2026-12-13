@@ -27,6 +27,7 @@ PEAK="${PEAK:-200}"          # patients in the rush
 SLOT_COUNTS="${SLOT_COUNTS:-1 10 100 1000}"
 REPS="${REPS:-3}"
 export AWS_REGION="${AWS_REGION:-us-east-1}"   # for the check's table lookup
+LOADTEST_LIMIT="${LOADTEST_LIMIT:-900}"        # seconds; a rush takes ~2-7 min end to end
 mkdir -p "$OUT" results/local
 
 # say MSG: print a timestamped line and keep it in the log. Goes to stderr, so it
@@ -38,9 +39,17 @@ die() { say "STOP: $*"; exit 1; }
 # makes ./setup.sh print plain lines instead of its full-screen view.
 setup() { ./setup.sh "$@" 2>&1 | tee -a "$LOG"; }
 
+# keys_ok: stop with a clear message when this laptop's AWS keys have expired.
+# Restarting the Learner Lab timer does NOT renew them: paste the new block each time
+keys_ok() {
+  aws sts get-caller-identity >/dev/null 2>&1 ||
+    die "AWS keys expired: paste new ones with ./setup.sh creds, then rerun the same command (finished runs are skipped)"
+}
+
 # deploy MODE TASKS: switch the booking service to this hold mode and task count.
 # --fast replaces all tasks at once, --yes skips the "apply?" question
 deploy() {
+  keys_ok
   say "deploy: hold_mode=$1, $2 task(s)"
   setup deploy --set hold_mode="$1" --set desired_count="$2" --set autoscaling_enabled=false --yes --fast \
     || die "deploy failed (see $LOG)"
@@ -52,12 +61,44 @@ seed() {
   setup seed --clinics 1 --types covid-vaccine --slots-per-type "$1" || die "seed failed"
 }
 
+# run_loadtest NAME ARGS: one ./setup.sh loadtest with a time limit. Over the limit it
+# gets SIGTERM, which ./setup.sh handles like Ctrl-C: it stops its AWS task itself
+# (SIGINT would be ignored: background jobs in a script ignore it).
+# Returns setup's exit code, or 124 when it ran over the limit
+run_loadtest() {
+  local name=$1; shift
+  # in the background so we can watch the clock; output still goes to the log and screen
+  ./setup.sh loadtest --name "$name" "$@" > >(tee -a "$LOG" >&2) 2>&1 &
+  local pid=$! waited=0
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$waited" -ge "$LOADTEST_LIMIT" ]; then
+      say "loadtest $name ran over ${LOADTEST_LIMIT}s, stopping it"
+      kill -TERM "$pid" 2>/dev/null
+      wait "$pid" 2>/dev/null || true
+      return 124
+    fi
+    sleep 5
+    waited=$((waited + 5))
+  done
+  wait "$pid"   # its exit code
+}
+
 # loadtest NAME ARGS: run Locust in AWS, then print the folder its results landed in.
-# Locust exits non-zero when requests fail; the results are still downloaded, so
-# only a missing folder stops the script
+# A test over the time limit is retried once. Locust exits non-zero when requests
+# fail; the results are still downloaded, so only a missing folder stops the script
 loadtest() {
   local name=$1; shift
-  setup loadtest --name "$name" "$@" >&2 || say "loadtest $name exited non-zero, using its results anyway"
+  local rc=0
+  keys_ok
+  run_loadtest "$name" "$@" || rc=$?
+  if [ "$rc" -eq 124 ]; then
+    keys_ok
+    say "retrying $name once"
+    rc=0
+    run_loadtest "$name" "$@" || rc=$?
+    [ "$rc" -ne 124 ] || die "loadtest $name ran over the time limit twice"
+  fi
+  [ "$rc" -eq 0 ] || say "loadtest $name exited $rc, using its results anyway"
   local dir
   dir=$(ls -td results/local/"$name"-*/ 2>/dev/null | head -1)   # newest folder for this name
   [ -n "$dir" ] && [ -d "$dir/history" ] || die "no results folder for $name"
@@ -146,6 +187,7 @@ rush() {
       fi
       local name="E2-$mode-${tasks}srv-${slots}slots-r$rep" dir code
       say "run $name"
+      keys_ok
       wait_until "$quiet"         # the last run's final minute is over before the seed writes
       seed "$slots"
       wait_until "$(next_minute)" # and the seed's minute is over before the rush starts
