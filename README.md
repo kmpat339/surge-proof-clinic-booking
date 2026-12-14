@@ -8,7 +8,7 @@ CS6650 Building Scalable Distributed Systems (Northeastern, Fall 2026) final pro
 
 | # | Part | Where |
 |---|---|---|
-| 1 | Code | This repository. Each member's work shows in the [commit history](https://github.com/kmpat339/surge-proof-clinic-booking/commits/main) and the [merged pull requests](https://github.com/kmpat339/surge-proof-clinic-booking/pulls?q=is%3Apr+is%3Amerged); who built what is under [Team](#team) and [How the project progressed](#how-the-project-progressed) |
+| 1 | Code | This repository ([`deliverables/1-code.md`](deliverables/1-code.md) lists every pull request and where each experiment's code is). Each member's work shows in the [commit history](https://github.com/kmpat339/surge-proof-clinic-booking/commits/main) and the [merged pull requests](https://github.com/kmpat339/surge-proof-clinic-booking/pulls?q=is%3Apr+is%3Amerged); who built what is under [Team](#team) and [How the project progressed](#how-the-project-progressed) |
 | 2 | Project management | [`deliverables/2-project-management.pdf`](deliverables/2-project-management.pdf) |
 | 3 | Experiments report | [`deliverables/3-experiments-report.pdf`](deliverables/3-experiments-report.pdf). The code for every experiment is in this repo: [Experiments](#experiments) links each one's scripts and results |
 | 4 | Community engagement | [`deliverables/4-community-engagement.md`](deliverables/4-community-engagement.md): our Piazza post and the projects we compared with |
