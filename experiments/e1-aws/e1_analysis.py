@@ -139,7 +139,7 @@ def style(ax):
 
 
 def plot_throughput(s, out):
-    fig, ax = plt.subplots(figsize=(8, 5.5))
+    fig, ax = plt.subplots(figsize=(10, 4))  # wide and short, so it takes little height in the report
     for workload, (label, color) in WORKLOADS.items():
         w = s[s["workload"] == workload]
         if w.empty:
@@ -154,10 +154,10 @@ def plot_throughput(s, out):
     ax.set_xscale("log", base=2)
     ax.set_xticks(TASKS, [str(t) for t in TASKS])
     ax.set_xlabel("booking tasks (0.25 vCPU each)")
-    ax.set_ylabel("max sustainable throughput (requests/s, p95 ≤ 500 ms, errors ≤ 1%)")
+    ax.set_ylabel("max sustainable req/s\n(p95 ≤ 500 ms, errors ≤ 1%)")
     ax.set_title("e1: throughput vs booking tasks (median of 3 runs; band = min–max)")
     style(ax)
-    ax.legend(frameon=False)
+    ax.legend(frameon=False, ncol=2)
     fig.tight_layout()
     fig.savefig(out / "e1_fig1_throughput.png", dpi=200)
 
