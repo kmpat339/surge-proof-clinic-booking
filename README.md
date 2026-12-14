@@ -58,7 +58,7 @@ Patients (Locust) ──► ALB ──► booking servers (Go, ECS Fargate, 1-8 
 | Part | What it does | Code |
 |---|---|---|
 | Booking API | List open slots, hold, confirm, release. Loosely follows HL7 FHIR Slot/Appointment; all patient data is synthetic | [`src/api`](src/api) |
-| Holds | A picked slot is reserved for 5 minutes, one active hold per patient. On DynamoDB a hold is one conditional write ("set held, only if still open"), so two servers can never both win a slot | [`src/slotstore`](src/slotstore) |
+| Holds | A picked slot is reserved for 5 minutes. On DynamoDB a hold is one conditional write ("set held, only if still open"), so two servers can never both win a slot | [`src/slotstore`](src/slotstore) |
 | Idempotency keys | A retried request books only once and gets back the original answer | [`src/api`](src/api) |
 | Slot stores | One interface, four stores, picked with `STORE_BACKEND`: in-memory, DynamoDB, PostgreSQL (Aurora/RDS baseline) and our own Raft store | [`src/slotstore`](src/slotstore), [`raft/`](raft) |
 | Cache | Redis cache-aside for slot lists, with a configurable TTL; falls back to the store if Redis fails | [`src/api`](src/api) |
@@ -95,7 +95,7 @@ Naive (read then write), a per-server lock, and a DynamoDB conditional write, on
 - **Conditional write: 0 extra winners, 0 double-bookings, 0 lost bookings** in all 27 of its runs.
 - Naive had extra winners in every run and real double-bookings in 11 of 24.
 - The per-server lock was correct on 1 server but failed on 4: each server's lock only covers its own requests.
-- Cost: one popular slot tops out near 1,000 holds/s, DynamoDB's per-partition write limit.
+- Cost: one popular clinic tops out near 1,000 holds/s, DynamoDB's per-partition write limit.
 
 <img src="results/e2/figures/e2-figure.png" width="720" alt="E2 extra winners and holds per second by approach">
 
