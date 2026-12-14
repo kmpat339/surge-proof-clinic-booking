@@ -13,7 +13,9 @@ When COVID vaccine eligibility opened in early 2021, booking sites failed across
 | | |
 |---|---|
 | Experiments report | [`deliverables/experiments-report.pdf`](deliverables/experiments-report.pdf) |
-| Project management write-up | [`deliverables/project-management.pdf`](deliverables/project-management.pdf) |
+| Project management write-up | [`deliverables/2-project-management.pdf`](deliverables/2-project-management.pdf) |
+| Presentation slides | [`deliverables/presentation-slides.pdf`](deliverables/presentation-slides.pdf) |
+| Piazza community post | _link added once posted_ |
 | Proposal | [`docs/proposal.pdf`](docs/proposal.pdf) |
 | Full proposal and team charter (HW9) | [`docs/hw9-proposal-and-team-charter.pdf`](docs/hw9-proposal-and-team-charter.pdf) |
 | Raft store design and experiments (E6-E15) | [`raft/docs/Raft store design and experiments.pdf`](raft/docs/Raft%20store%20design%20and%20experiments.pdf) |
@@ -86,7 +88,7 @@ Every change went through a pull request into `main`; the full history is in the
 | Dec 10 | Booking API (#3), Dockerfile, `/metrics` and graceful shutdown (#4, #6), the whole AWS stack in Terraform with monitoring and the `./setup.sh` wizard (#5), DynamoDB store (#7) |
 | Dec 11 | E2 hold modes, seed and smoke test (#8-#10), private monitoring, fault injection and the shared Locust suite (#11), table seeding (#12), deploy and smoke-test fixes (#13, #17), in-region load generator (#14, #15), Redis cache for E3 (#16), the correctness check (#18) |
 | Dec 12 | Admission worker for the waiting room (#19), Raft store with experiments E6-E15 (#20, #21) |
-| Dec 13 | E4 waiting-room runs (#22), E2 runs and results (#23), E1 and E5 runs and results |
+| Dec 13 | E4 waiting-room runs (#22), E2 runs and results (#23), E1 and E5 runs and results (#24) |
 
 ## Team
 
