@@ -59,7 +59,7 @@ Rerunning a command skips the runs already in `results/e2/summary.csv`.
 - **Extra winner:** a patient told "you have the hold" while another patient's hold on the same slot was still active. Every slot should have exactly 1 winner, so anything above 0 is a correctness failure.
 - **Double-booking:** two patients both told "booked" for the same slot. The worst failure: two people show up for one appointment.
 - **Lost booking:** a patient told "booked" whose booking is no longer in the database, because another patient's write overwrote it. That patient shows up and has no appointment.
-- **Throttled:** DynamoDB refused a write because one item got more writes per second than it allows. The write never happens, so it cannot cause a double-booking. The patient gets an error and can retry.
+- **Throttled:** DynamoDB refused a write because one partition got more writes per second than it allows (about 1,000). All slots of a clinic share one partition, because the clinic is the partition key. The write never happens, so it cannot cause a double-booking. The patient gets an error and can retry.
 
 ### Extra winners
 
@@ -101,7 +101,7 @@ Out of 3 runs per setting, 200 patients. Each double-booking causes exactly one 
 - **Conditional** had 0 extra winners, 0 double-bookings and 0 lost bookings in all 27 of its rush runs (1 and 4 servers, 200 and 1,000 patients).
 - **Naive** had extra winners in every run, and real double-bookings with lost bookings in 11 of its 24 runs with 200 patients.
 - **Lock** was correct on 1 server (0 extra winners in all 12 runs) and failed on 4: extra winners in 10 of 12 runs and double-bookings in 6. Each server's lock only covers the requests that reach that server.
-- **One popular slot tops out at ~1,000 holds/s.** With 4 servers, conditional hit DynamoDB's per-item write limit: between 0.7% and 26% of hold attempts were throttled. The fine step test flattened at ~1,000 holds/s from 6 patients on. Correctness held, because a throttled write is never applied.
+- **One popular clinic tops out at ~1,000 holds/s.** With 4 servers, conditional hit DynamoDB's per-partition write limit (all slots share the partition key `clinic-1`, and the cap was the same at 1, 10 and 100 slots): between 0.7% and 26% of hold attempts were throttled. The fine step test flattened at ~1,000 holds/s from 6 patients on. Correctness held, because a throttled write is never applied.
 - **1,000 patients** (4 servers, 1 slot): conditional still had 0 extra winners, naive had 5 to 19.
 
 Limitations, the step test, CPU and the full tables are in [report.md](report.md).
