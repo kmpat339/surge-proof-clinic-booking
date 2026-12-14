@@ -154,7 +154,7 @@ A custom 3-node Raft store (one node per AZ) vs. DynamoDB on-demand and Aurora P
 - **DynamoDB failed 97% and Aurora 96%**, both on one-hot-key limits (per-partition write cap; single writer with row locks).
 - Raft batches decisions per disk flush and answers losing requests without a log write.
 
-<img src="raft/results/20261211-170107/fig-surge.png" width="720" alt="E6 surge: Raft vs DynamoDB vs Aurora">
+<img src="raft/results/20261211-170107/fig-e6-surge.png" width="720" alt="E6 surge: answered and failed requests per second, Raft vs DynamoDB vs Aurora">
 
 [Raft README](raft/README.md) · [design and experiments report](raft/docs/Raft%20store%20design%20and%20experiments.pdf) · [code](raft/scripts/e6) · [results](raft/results)
 
